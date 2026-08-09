@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "scope": "anime-safe starter catalogue",
+  "crews": [
+    {
+      "slug":"straw-hat-pirates","official_name":"Straw Hat Pirates","former_names":[],"captain_name":"Monkey D. Luffy","ships":["Going Merry","Thousand Sunny"],"alliances":["Straw Hat Grand Fleet"],"former_alliances":[],"territories":[],"bases":[],"canon_status":"active","anime_debut":"Episode 1","manga_debut":"Chapter 1","divisions":[],"subordinate_crews":["Straw Hat Grand Fleet"],"named_count":10,"unnamed_confirmed":false,"estimated_size":10,"canon_source":"One Piece manga and anime; verify against licensed current releases","verified_on":"2026-08-08","spoiler_level":"anime",
+      "members":[
+        {"name":"Monkey D. Luffy","aliases":["Straw Hat Luffy"],"role":"Captain","rank":"Captain","bounty":3000000000,"previous_bounties":[30000000,100000000,300000000,400000000,500000000,1500000000],"selectable":true,"senior":true,"minimum_contribution":0,"spoiler_level":"anime"},
+        {"name":"Roronoa Zoro","aliases":["Pirate Hunter"],"role":"Combatant","rank":"Senior Officer","bounty":1111000000,"selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"},
+        {"name":"Nami","aliases":["Cat Burglar"],"role":"Navigator","bounty":366000000,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Usopp","aliases":["God Usopp"],"role":"Sniper","bounty":500000000,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Sanji","aliases":["Black Leg"],"role":"Cook","rank":"Senior Officer","bounty":1032000000,"selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"},
+        {"name":"Tony Tony Chopper","aliases":["Cotton Candy Lover"],"role":"Doctor","bounty":1000,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Nico Robin","aliases":["Devil Child"],"role":"Archaeologist","bounty":930000000,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Franky","aliases":["Cyborg Franky"],"role":"Shipwright","bounty":394000000,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Brook","aliases":["Soul King"],"role":"Musician","bounty":383000000,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Jinbe","aliases":["Knight of the Sea"],"role":"Helmsman","rank":"Senior Officer","bounty":1100000000,"selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"}
+      ]
+    },
+    {
+      "slug":"heart-pirates","official_name":"Heart Pirates","former_names":[],"captain_name":"Trafalgar Law","ships":["Polar Tang"],"alliances":[],"former_alliances":["Ninja-Pirate-Mink-Samurai Alliance"],"territories":[],"bases":[],"canon_status":"active","anime_debut":"Episode 392","manga_debut":"Chapter 498","divisions":[],"subordinate_crews":[],"named_count":6,"unnamed_confirmed":true,"estimated_size":21,"canon_source":"One Piece manga and anime; verify against licensed current releases","verified_on":"2026-08-08","spoiler_level":"anime",
+      "members":[
+        {"name":"Trafalgar Law","aliases":["Surgeon of Death"],"role":"Captain","rank":"Captain","bounty":3000000000,"selectable":true,"senior":true,"spoiler_level":"anime"},
+        {"name":"Bepo","aliases":[],"role":"Navigator","rank":"Officer","bounty":500,"selectable":true,"spoiler_level":"anime"},
+        {"name":"Shachi","aliases":[],"role":"Combatant","rank":"Officer","selectable":true,"spoiler_level":"anime"},
+        {"name":"Penguin","aliases":[],"role":"Combatant","rank":"Officer","selectable":true,"spoiler_level":"anime"},
+        {"name":"Jean Bart","aliases":[],"role":"Crew Member","selectable":true,"spoiler_level":"anime"},
+        {"name":"Ikkaku","aliases":[],"role":"Crew Member","selectable":true,"spoiler_level":"anime"}
+      ]
+    },
+    {
+      "slug":"kid-pirates","official_name":"Kid Pirates","former_names":[],"captain_name":"Eustass Kid","ships":["Victoria Punk"],"alliances":[],"former_alliances":["Kid-On Air-Hawkins Alliance"],"territories":[],"bases":[],"canon_status":"unknown","anime_debut":"Episode 392","manga_debut":"Chapter 498","divisions":[],"subordinate_crews":[],"named_count":4,"unnamed_confirmed":true,"estimated_size":31,"canon_source":"One Piece manga and anime; verify against licensed current releases","verified_on":"2026-08-08","spoiler_level":"anime",
+      "members":[{"name":"Eustass Kid","aliases":["Captain Kid"],"role":"Captain","rank":"Captain","bounty":3000000000,"selectable":true,"senior":true,"spoiler_level":"anime"},{"name":"Killer","aliases":["Massacre Soldier"],"role":"Combatant","rank":"First Mate","bounty":200000000,"selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"},{"name":"Heat","aliases":[],"role":"Combatant","selectable":true,"spoiler_level":"anime"},{"name":"Wire","aliases":[],"role":"Combatant","selectable":true,"spoiler_level":"anime"}]
+    },
+    {
+      "slug":"whitebeard-pirates","official_name":"Whitebeard Pirates","former_names":[],"captain_name":"Edward Newgate","ships":["Moby Dick"],"alliances":[],"former_alliances":[],"territories":["Fish-Man Island (former protection)"],"bases":[],"canon_status":"disbanded","anime_debut":"Episode 151","manga_debut":"Chapter 234","divisions":["16 divisions"],"subordinate_crews":["Allied crews"],"named_count":20,"unnamed_confirmed":true,"estimated_size":1600,"canon_source":"One Piece manga and anime; verify against licensed current releases","verified_on":"2026-08-08","spoiler_level":"anime",
+      "members":[{"name":"Edward Newgate","aliases":["Whitebeard"],"role":"Captain","rank":"Captain","status":"deceased","bounty":5046000000,"selectable":true,"senior":true,"spoiler_level":"anime"},{"name":"Marco","aliases":["Marco the Phoenix"],"role":"Doctor","rank":"First Division Commander","bounty":1374000000,"selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"},{"name":"Portgas D. Ace","aliases":["Fire Fist Ace"],"role":"Combatant","rank":"Second Division Commander","status":"deceased","bounty":550000000,"selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"},{"name":"Jozu","aliases":["Diamond Jozu"],"role":"Combatant","rank":"Third Division Commander","selectable":true,"senior":true,"minimum_contribution":50,"spoiler_level":"anime"}]
+    }
+  ]
+}
