@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 
 from .db import Session, init_db
@@ -15,6 +17,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Morgans World News", version="0.1.0", lifespan=lifespan)
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="frontend-assets")
 
 DISCLAIMER = "Fictional community game data only. Territory states are not political or legal claims. No precise location data is collected or published."
 
@@ -115,14 +121,11 @@ async def article(slug: str):
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
-    return HTML
-
-
-HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Morgans World News</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>
-:root{--paper:#f3e8c7;--ink:#18150f;--red:#9f1d20;--navy:#243449}*{box-sizing:border-box}body{margin:0;background:#151515;color:var(--ink);font-family:Georgia,serif}.mast{background:var(--paper);border-bottom:7px double var(--ink);padding:20px;text-align:center}.mast h1{font-size:clamp(2rem,7vw,5rem);line-height:.8;margin:10px;letter-spacing:-.05em}.kicker{color:var(--red);font:bold .75rem system-ui;letter-spacing:.3em}.notice{background:var(--navy);color:white;text-align:center;padding:9px;font:12px system-ui}.layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:18px;padding:18px;max-width:1500px;margin:auto}.panel{background:var(--paper);border:1px solid #7d7155;box-shadow:4px 4px #000;padding:14px}#map{height:68vh;min-height:480px}.controls{display:flex;gap:8px;margin-bottom:10px}input,button{padding:10px;border:1px solid #514935;background:#fffdf5}button{background:var(--red);color:#fff;font-weight:bold}.story{border-top:1px solid #7d7155;padding:14px 0}.story h3{margin:0}.legend{display:flex;gap:15px;font:12px system-ui;flex-wrap:wrap}.dot{display:inline-block;width:12px;height:12px;margin-right:4px}@media(max-width:800px){.layout{grid-template-columns:1fr}#map{height:55vh}}</style></head><body>
-<header class="mast"><div class="kicker">THE WORLD'S ECONOMIC JOURNAL</div><h1>MORGANS WORLD NEWS</h1><div>Truth, spectacle, and the state of the Grand Line</div></header><div class="notice">FICTIONAL COMMUNITY GAME — not a real political claim. No precise member locations are shown.</div>
-<main class="layout"><section class="panel"><div class="controls"><input id="guild" placeholder="Discord guild ID"><input id="season" placeholder="Season (e.g. 2026-S1)"><button onclick="loadWorld()">Open world map</button></div><div class="legend"><span><i class="dot" style="background:#334155"></i>World Government</span><span><i class="dot" style="background:#e67e22"></i>Contested</span><span><i class="dot" style="background:#8b5cf6"></i>Alliance</span><span><i class="dot" style="background:#10b981"></i>Pirate territory</span></div><div id="map"></div></section><aside class="panel"><div class="kicker">LATEST DISPATCHES</div><h2>Big News!</h2><div id="news">Enter a guild and season to load public records.</div></aside></main>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>
-const map=L.map('map',{minZoom:2}).setView([15,10],2);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);let layer;
-async function loadWorld(){let g=document.querySelector('#guild').value,s=document.querySelector('#season').value;if(!g||!s)return;let [t,n,geo]=await Promise.all([fetch(`/api/territories?guild_id=${g}&season=${encodeURIComponent(s)}`).then(r=>r.json()),fetch(`/api/news?guild_id=${g}`).then(r=>r.json()),fetch('https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson').then(r=>r.json())]);let by=Object.fromEntries(t.territories.map(x=>[x.country_code,x]));if(layer)map.removeLayer(layer);layer=L.geoJSON(geo,{style:f=>{let x=by[f.properties['ISO3166-1-Alpha-2']],c=!x?'#334155':x.state==='contested'?'#e67e22':x.state==='alliance_sphere'?'#8b5cf6':x.crew_color;return{color:'#ede3c4',weight:1,fillColor:c,fillOpacity:.75}},onEachFeature:(f,l)=>{let x=by[f.properties['ISO3166-1-Alpha-2']];l.bindPopup(`<b>${f.properties.name}</b><br>${x?`${x.state.replaceAll('_',' ')}<br>${x.crew||'World Government'}<br>Influence: ${x.score}<br>Opted-in representatives: ${x.opted_in_representatives}`:'World Government State'}`)}}).addTo(map);document.querySelector('#news').innerHTML=n.length?n.slice(0,10).map(x=>`<article class="story"><h3>${esc(x.headline)}</h3><p>${esc(x.body)}</p></article>`).join(''):'No published news.'}function esc(s){let d=document.createElement('div');d.textContent=s;return d.innerHTML}
-</script></body></html>"""
+    index = FRONTEND_DIST / "index.html"
+    if index.is_file():
+        return FileResponse(index)
+    return HTMLResponse(
+        "<h1>Frontend not built</h1><p>Run <code>npm install && npm run build</code> in "
+        "<code>frontend/</code>, or start the container build.</p>",
+        status_code=503,
+    )

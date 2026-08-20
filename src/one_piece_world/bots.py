@@ -90,6 +90,7 @@ def make_chopper() -> WorldBot:
 
     @crew.command(name="available", description="Show claimable anime-safe canon crews")
     async def available(i: discord.Interaction, manga_spoilers: bool = False):
+        await i.response.defer(ephemeral=True)
         async with Session() as db:
             rows = await canon_crews(db, i.guild_id, manga_spoilers and staff(i))
         await reply(
@@ -170,15 +171,26 @@ def make_chopper() -> WorldBot:
                 role = await i.guild.create_role(name=name, colour=discord.Colour.from_str(colour))
                 await i.user.add_roles(role)
                 row.role_id = role.id
+                overwrites = {
+                    i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+                }
+                channel = await i.guild.create_text_channel(
+                    f"crew-{name.lower().replace(' ', '-')[:70]}",
+                    overwrites=overwrites,
+                    reason="Crew private channel",
+                )
+                row.channel_id = channel.id
                 await db.commit()
             await reply(
-                i, f"🏴 **{name}** created. Recruit {row.minimum_roster} members within 7 days."
+                i, f"🏴 **{name}** created. Recruit {row.minimum_roster} members within 7 days. {channel.mention}"
             )
         except (RuleError, ValueError, discord.HTTPException) as e:
             await reply(i, f"Could not create crew: {e}")
 
     @crew.command(name="join", description="Join a crew with room in its roster")
     async def join(i: discord.Interaction, crew_name: str):
+        await i.response.defer(ephemeral=True)
         try:
             async with Session() as db:
                 row = await db.scalar(
@@ -217,8 +229,51 @@ def make_chopper() -> WorldBot:
         except (RuleError, discord.HTTPException) as e:
             await reply(i, str(e))
 
+    @crew.command(name="channel", description="Create a private text channel for your crew")
+    async def crew_channel(i: discord.Interaction):
+        await i.response.defer(ephemeral=True)
+        try:
+            async with Session() as db:
+                crew = await db.scalar(
+                    select(ServerCrew).where(
+                        ServerCrew.guild_id == i.guild_id,
+                        ServerCrew.captain_user_id == i.user.id,
+                    )
+                )
+                if not crew:
+                    raise RuleError("Only a crew captain can create a crew channel.")
+                if crew.channel_id:
+                    existing = i.guild.get_channel(crew.channel_id)
+                    if existing:
+                        raise RuleError(
+                            f"Your crew already has a channel: {existing.mention}"
+                        )
+                role = i.guild.get_role(crew.role_id)
+                if not role:
+                    role = await i.guild.create_role(
+                        name=crew.name,
+                        colour=discord.Colour.from_str(crew.color or "#64748b"),
+                        reason="Crew channel setup",
+                    )
+                    crew.role_id = role.id
+                overwrites = {
+                    i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+                }
+                channel = await i.guild.create_text_channel(
+                    f"crew-{crew.name.lower().replace(' ', '-')[:70]}",
+                    overwrites=overwrites,
+                    reason="Crew private channel",
+                )
+                crew.channel_id = channel.id
+                await db.commit()
+            await reply(i, f"Private channel created: {channel.mention}")
+        except RuleError as e:
+            await reply(i, str(e))
+
     @crew.command(name="recruitment-crisis", description="Open a voluntary Recruitment Fight")
     async def crisis(i: discord.Interaction, opponent: str):
+        await i.response.defer()
         async with Session() as db:
             own = await db.scalar(
                 select(ServerCrew).where(
@@ -247,6 +302,7 @@ def make_chopper() -> WorldBot:
         name="propose", description="Propose an official alliance of two to four crews"
     )
     async def propose_alliance(i: discord.Interaction, name: str, invited_crews: str):
+        await i.response.defer()
         try:
             async with Session() as db:
                 own = await db.scalar(
@@ -304,6 +360,7 @@ def make_chopper() -> WorldBot:
 
     @alliance.command(name="accept", description="Accept an alliance invitation as captain")
     async def accept_alliance(i: discord.Interaction, alliance_id: int):
+        await i.response.defer()
         try:
             async with Session() as db:
                 own = await db.scalar(
@@ -338,6 +395,7 @@ def make_chopper() -> WorldBot:
 
     @character.command(name="available", description="Show open characters in your crew")
     async def characters(i: discord.Interaction):
+        await i.response.defer(ephemeral=True)
         async with Session() as db:
             m = await db.scalar(
                 select(CrewMember).where(
@@ -376,6 +434,7 @@ def make_chopper() -> WorldBot:
 
     @character.command(name="select", description="Select an open canonical character")
     async def choose(i: discord.Interaction, name: str):
+        await i.response.defer(ephemeral=True)
         try:
             async with Session() as db:
                 ch = await db.scalar(
@@ -392,6 +451,7 @@ def make_chopper() -> WorldBot:
         name="create", description="Create your primary original character in a custom crew"
     )
     async def create_character(i: discord.Interaction, name: str, position: str):
+        await i.response.defer(ephemeral=True)
         from .models import CharacterAssignment
 
         async with Session() as db:
@@ -439,6 +499,7 @@ def make_chopper() -> WorldBot:
         name="suggest", description="Get role suggestions without automatic senior assignment"
     )
     async def suggest(i: discord.Interaction, interests: str):
+        await i.response.defer(ephemeral=True)
         async with Session() as db:
             m = await db.scalar(
                 select(CrewMember).where(
@@ -455,6 +516,7 @@ def make_chopper() -> WorldBot:
 
     @davy.command(name="challenge", description="Challenge a fairly matched crew")
     async def fight(i: discord.Interaction, defender: str, reward: str = "recognition"):
+        await i.response.defer()
         try:
             async with Session() as db:
                 a = await db.scalar(
@@ -481,6 +543,7 @@ def make_chopper() -> WorldBot:
 
     @davy.command(name="accept", description="Accept a pending challenge as the defending captain")
     async def accept(i: discord.Interaction, fight_id: int):
+        await i.response.defer()
         try:
             async with Session() as db:
                 row = await accept_fight(db, i.guild_id, fight_id, i.user.id)
@@ -494,6 +557,7 @@ def make_chopper() -> WorldBot:
     async def result(i: discord.Interaction, fight_id: int, winner_crew: str):
         if not staff(i):
             return await reply(i, "This command requires staff authority.")
+        await i.response.defer()
         try:
             async with Session() as db:
                 winner = await db.scalar(
@@ -520,6 +584,7 @@ def make_chopper() -> WorldBot:
     async def affiliate(
         i: discord.Interaction, country_name: str, season: str, public_on_map: bool = False
     ):
+        await i.response.defer(ephemeral=True)
         c = pycountry.countries.lookup(country_name) if country_name else None
         try:
             if not c:
@@ -546,6 +611,7 @@ def make_chopper() -> WorldBot:
     ):
         if not staff(i):
             return await reply(i, "This command requires staff authority.")
+        await i.response.defer(ephemeral=True)
         try:
             c = pycountry.countries.lookup(country_name)
         except LookupError:
@@ -585,6 +651,7 @@ def make_chopper() -> WorldBot:
     async def close_week(i: discord.Interaction, season: str):
         if not staff(i):
             return await reply(i, "This command requires staff authority.")
+        await i.response.defer()
         async with Session() as db:
             results = await resolve_territories(db, i.guild_id, season)
         await reply(
@@ -618,6 +685,7 @@ def make_morgans() -> WorldBot:
 
     @bot.tree.command(name="lore", description="Look up anime-safe canonical crew knowledge")
     async def lore(i: discord.Interaction, crew_name: str):
+        await i.response.defer(ephemeral=True)
         async with Session() as db:
             c = await db.scalar(
                 select(CanonCrew).where(func.lower(CanonCrew.official_name) == crew_name.casefold())
@@ -646,6 +714,7 @@ def make_morgans() -> WorldBot:
 
     @news.command(name="latest", description="Read Morgans' latest published headlines")
     async def latest(i: discord.Interaction):
+        await i.response.defer()
         async with Session() as db:
             rows = (
                 await db.scalars(
@@ -667,6 +736,7 @@ def make_morgans() -> WorldBot:
     async def publish(i: discord.Interaction, article_id: int):
         if not staff(i):
             return await reply(i, "This command requires staff authority.")
+        await i.response.defer()
         async with Session() as db:
             row = await db.get(Article, article_id)
             if not row or row.guild_id != i.guild_id:
@@ -688,6 +758,7 @@ def make_imu() -> WorldBot:
     async def bounty(i: discord.Interaction, member: discord.Member, amount: int, reason: str):
         if not staff(i):
             return await reply(i, "This command requires staff authority.")
+        await i.response.defer()
         async with Session() as db:
             await issue_bounty(db, i.guild_id, member.id, amount, reason, i.user.id)
         await reply(i, f"☠️ New bounty for {member.mention}: **฿{amount:,}** — {reason}", False)
@@ -696,6 +767,7 @@ def make_imu() -> WorldBot:
     async def emergency(i: discord.Interaction, crew_name: str, reason: str, hours: int = 72):
         if not staff(i):
             return await reply(i, "This command requires staff authority.")
+        await i.response.defer()
         try:
             async with Session() as db:
                 crew = await db.scalar(

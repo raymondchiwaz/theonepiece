@@ -8,4 +8,6 @@ __pycache__/
 *.py[cod]
 dist/
 build/
+frontend/node_modules/
+frontend/dist/
 *.egg-info/

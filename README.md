@@ -18,6 +18,32 @@ The public territory feature is explicitly a **fictional community game**. It st
 
 SQLite is the zero-setup default. For PostgreSQL, set `DATABASE_URL=postgresql+asyncpg://...` or use `podman compose up --build`.
 
+## React map frontend
+
+The newspaper UI is a React/Vite application in `frontend/`. It uses a vendored MapCN-compatible component built on MapLibre GL for the interactive territory map. Build it before running the Python app locally:
+
+```bash
+cd frontend
+npm install
+npm run build
+cd ..
+.venv/bin/one-piece-world
+```
+
+The container build performs the frontend build automatically. The public API remains on the same origin, so the browser can call `/api/news` and `/api/territories` without separate configuration.
+
+## DeepSeek configuration
+
+Set these values in `.env` when you are ready to enable AI-assisted features:
+
+```bash
+DEEPSEEK_API_KEY=
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-v4-flash
+```
+
+The credentials are configured but deliberately not used for any bot action yet; the current bots continue to use structured canon data and rule-based workflows.
+
 ## Commands
 
 Chopper:

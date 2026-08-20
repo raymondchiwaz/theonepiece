@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     character_cooldown_days: int = 14
     country_cooldown_days: int = 90
     territory_threshold: float = 100
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-v4-flash"
 
 
 @lru_cache
