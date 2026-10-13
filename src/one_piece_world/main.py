@@ -10,7 +10,7 @@ from .db import init_db
 async def serve():
     await init_db()
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info"))
-    await asyncio.gather(server.serve(), run_bots())
+    await asyncio.gather(server.serve(), run_bots(), return_exceptions=True)
 
 
 def main():

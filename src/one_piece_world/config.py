@@ -13,9 +13,9 @@ class Settings(BaseSettings):
     staff_role_id: int | None = None
     public_base_url: str = "http://localhost:8000"
     anime_safe_default: bool = True
-    character_cooldown_days: int = 14
-    country_cooldown_days: int = 90
     territory_threshold: float = 100
+    berry_stake: int = 50
+    poach_window_hours: int = 48
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-flash"

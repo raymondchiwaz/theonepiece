@@ -11,43 +11,91 @@ from sqlalchemy import func, select
 
 from .config import settings
 from .db import Session
+from .flavor import embed as bot_embed
+from .flavor import error as error_embed
 from .models import (
     Alliance,
     AllianceMember,
     Article,
     CanonCharacter,
     CanonCrew,
-    CountryInfluence,
+    CharacterAssignment,
+    CrewLevel,
     CrewMember,
+    CrewState,
     ServerCrew,
 )
 from .services import (
     RuleError,
     accept_fight,
     affiliate_country,
+    bounty_board,
     canon_crews,
     challenge,
     claim_crew,
     complete_fight,
     create_custom_crew,
+    crew_members,
+    crew_profile,
     declare_emergency,
     issue_bounty,
+    join_crew,
+    leaderboard,
+    leave_crew,
+    open_fights,
+    poach_member,
     resolve_territories,
-    role_suggestions,
     select_character,
+    set_influence,
     weekly_maintenance,
 )
+
+STATE_EMOJI = {
+    CrewState.PROVISIONAL: "🐣 Provisional",
+    CrewState.ACTIVE: "⚓ Active",
+    CrewState.VULNERABLE: "🎯 Vulnerable",
+    CrewState.RECOVERY: "🩹 Recovering",
+    CrewState.DISBANDED: "💀 Disbanded",
+}
+
+LEVEL_CHOICES = [
+    app_commands.Choice(name="Rookie — 6 slots", value="rookie"),
+    app_commands.Choice(name="Grand Line — 8 slots", value="grand_line"),
+    app_commands.Choice(name="Supernova — 10 slots", value="supernova"),
+    app_commands.Choice(name="Emperor — 12 slots", value="emperor"),
+]
+
+STAKE_CHOICES = [
+    app_commands.Choice(name="Berries — 50 BP pot, winner takes all", value="berries"),
+    app_commands.Choice(name="Crew member — winner steals one sailor", value="crew_member"),
+    app_commands.Choice(name="Bragging rights — pride only", value="bragging_rights"),
+]
+
+PRESENCES = {
+    "chopper": lambda: discord.Activity(
+        type=discord.ActivityType.watching, name="for new crewmates"
+    ),
+    "morgans": lambda: discord.Activity(
+        type=discord.ActivityType.watching, name="the seas for BIG NEWS"
+    ),
+    "imu": lambda: discord.Game(name="on the Empty Throne"),
+}
 
 
 def guild_scope():
     return discord.Object(id=settings().discord_guild_id) if settings().discord_guild_id else None
 
 
-async def reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
-    if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=ephemeral)
+async def send(i: discord.Interaction, embed: discord.Embed, ephemeral: bool = True):
+    if interaction_response_done := i.response.is_done():
+        await i.followup.send(embed=embed, ephemeral=ephemeral)
     else:
-        await interaction.response.send_message(text, ephemeral=ephemeral)
+        await i.response.send_message(embed=embed, ephemeral=ephemeral)
+    return interaction_response_done
+
+
+async def fail(i: discord.Interaction, bot: str, e: Exception):
+    await send(i, error_embed(bot, str(e)))
 
 
 def staff(interaction: discord.Interaction) -> bool:
@@ -61,8 +109,9 @@ def staff(interaction: discord.Interaction) -> bool:
 
 
 class WorldBot(commands.Bot):
-    def __init__(self, name: str):
+    def __init__(self, key: str, name: str):
         super().__init__(command_prefix="!", intents=discord.Intents(guilds=True, members=True))
+        self.key = key
         self.world_name = name
         self.background_loops = []
 
@@ -77,30 +126,119 @@ class WorldBot(commands.Bot):
             loop.start()
 
     async def on_ready(self):
+        await self.change_presence(activity=PRESENCES[self.key]())
         print(f"{self.world_name} ready as {self.user}")
 
 
+# ---------------------------------------------------------------- autocompletes
+
+
+async def ac_server_crews(interaction: discord.Interaction, current: str):
+    async with Session() as db:
+        names = (
+            await db.scalars(
+                select(ServerCrew.name)
+                .where(ServerCrew.guild_id == interaction.guild_id)
+                .order_by(ServerCrew.name)
+            )
+        ).all()
+    cur = current.casefold()
+    return [
+        app_commands.Choice(name=n, value=n) for n in names if cur in n.casefold()
+    ][:25]
+
+
+async def ac_claimable_crews(interaction: discord.Interaction, current: str):
+    async with Session() as db:
+        pairs = await canon_crews(db, interaction.guild_id)
+    cur = current.casefold()
+    return [
+        app_commands.Choice(name=c.official_name, value=c.official_name)
+        for c, state in pairs
+        if state == "available" and cur in c.official_name.casefold()
+    ][:25]
+
+
+async def ac_canon_crews(interaction: discord.Interaction, current: str):
+    async with Session() as db:
+        pairs = await canon_crews(db, interaction.guild_id)
+    cur = current.casefold()
+    return [
+        app_commands.Choice(name=c.official_name, value=c.official_name)
+        for c, _ in pairs
+        if cur in c.official_name.casefold()
+    ][:25]
+
+
+async def ac_open_characters(interaction: discord.Interaction, current: str):
+    async with Session() as db:
+        member = await db.scalar(
+            select(CrewMember).where(
+                CrewMember.guild_id == interaction.guild_id,
+                CrewMember.user_id == interaction.user.id,
+                CrewMember.active,
+            )
+        )
+        if not member:
+            return []
+        crew = await db.get(ServerCrew, member.crew_id)
+        if not crew or not crew.canon_crew_id:
+            return []
+        rows = (
+            await db.scalars(
+                select(CanonCharacter).where(
+                    CanonCharacter.crew_id == crew.canon_crew_id, CanonCharacter.selectable
+                )
+            )
+        ).all()
+        used = set(
+            (
+                await db.scalars(
+                    select(CharacterAssignment.character_id).where(
+                        CharacterAssignment.guild_id == interaction.guild_id,
+                        CharacterAssignment.released_at.is_(None),
+                    )
+                )
+            ).all()
+        )
+    cur = current.casefold()
+    return [
+        app_commands.Choice(name=f"{c.name} — {c.role}", value=c.name)
+        for c in rows
+        if c.id not in used and cur in c.name.casefold()
+    ][:25]
+
+
+# ------------------------------------------------------------------- Chopper
+
+
 def make_chopper() -> WorldBot:
-    bot = WorldBot("Chopper")
-    crew = app_commands.Group(name="crew", description="Create and manage playable crews")
-    character = app_commands.Group(name="character", description="Playable character slots")
+    bot = WorldBot("chopper", "Chopper")
+    crew = app_commands.Group(name="crew", description="Crew life on the Grand Line")
+    character = app_commands.Group(name="character", description="Pick your character")
     alliance = app_commands.Group(name="alliance", description="Pirate alliances")
-    country = app_commands.Group(name="country", description="Seasonal fictional territories")
+    country = app_commands.Group(name="country", description="World map territory game")
     davy = app_commands.Group(name="davy", description="Davy Back Fights")
 
-    @crew.command(name="available", description="Show claimable anime-safe canon crews")
+    @crew.command(name="available", description="See which canon crews are still free")
     async def available(i: discord.Interaction, manga_spoilers: bool = False):
         await i.response.defer(ephemeral=True)
         async with Session() as db:
             rows = await canon_crews(db, i.guild_id, manga_spoilers and staff(i))
-        await reply(
-            i,
-            "🏴 **Choose a crew to claim**\n"
-            + "\n".join(f"{c.official_name} — {s.title()}" for c, s in rows)[:1900],
-        )
+        lines, free = [], 0
+        for c, state in rows:
+            mark = "✅" if state == "available" else "⛔"
+            free += state == "available"
+            lines.append(f"{mark} **{c.official_name}**")
+        body = "\n".join(lines)[:3800]
+        e = bot_embed("chopper", f"🏴‍☠️ {free} crews still unclaimed", body)
+        e.set_footer(text="Claim one with /crew claim — the sea won't wait!")
+        await send(i, e)
 
-    @crew.command(name="claim", description="Claim an available canonical crew")
-    async def claim(i: discord.Interaction, crew_name: str, level: str = "rookie"):
+    @crew.command(name="claim", description="Claim a canon crew and become its captain")
+    @app_commands.autocomplete(crew_name=ac_claimable_crews)
+    @app_commands.choices(level=LEVEL_CHOICES)
+    async def claim(i: discord.Interaction, crew_name: str, level: app_commands.Choice[str]):
         await i.response.defer(ephemeral=True)
         try:
             async with Session() as db:
@@ -110,47 +248,52 @@ def make_chopper() -> WorldBot:
                     )
                 )
                 if not canon:
-                    raise RuleError("Use the official crew name shown by /crew available.")
-                from .models import CrewLevel
-
+                    raise RuleError("Pick a crew from the list — /crew available shows them.")
                 row = await claim_crew(
-                    db, i.guild_id, i.user.id, i.user.display_name, canon.id, CrewLevel(level)
+                    db, i.guild_id, i.user.id, i.user.display_name, canon.id, CrewLevel(level.value)
                 )
-                role = await i.guild.create_role(
-                    name=row.name,
-                    colour=discord.Colour.from_str(row.color),
-                    reason="Canonical crew claim",
-                )
-                overwrites = {
-                    i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                    role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
-                }
-                channel = await i.guild.create_text_channel(
-                    f"recruit-{row.name.lower().replace(' ', '-')[:70]}",
-                    overwrites=overwrites,
-                    reason="Crew recruitment",
-                )
-                await i.user.add_roles(role, reason="Crew captain")
-                row.role_id = role.id
-                row.channel_id = channel.id
-                await db.commit()
-            await reply(
-                i,
-                f"🏴 **{row.name} claimed!** Provisional for 7 days. Recruit at least {row.minimum_roster} active members. {channel.mention}",
+            role = await i.guild.create_role(
+                name=row.name,
+                colour=discord.Colour.from_str(row.color),
+                reason="Canonical crew claim",
             )
+            overwrites = {
+                i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+            }
+            channel = await i.guild.create_text_channel(
+                f"crew-{row.name.lower().replace(' ', '-')[:70]}", overwrites=overwrites
+            )
+            await i.user.add_roles(role, reason="Crew captain")
+            async with Session() as db:
+                fresh = await db.get(ServerCrew, row.id)
+                fresh.role_id, fresh.channel_id = role.id, channel.id
+                await db.commit()
+            e = bot_embed(
+                "chopper",
+                f"🏴 {row.name} — flag raised!",
+                f"**{i.user.display_name}** takes the helm as captain!\n"
+                f"Gather **{row.minimum_roster} crewmates within 7 days** to sail officially.\n"
+                f"Private deck: {channel.mention}",
+            )
+            if row.jolly_roger_url:
+                e.set_thumbnail(url=row.jolly_roger_url)
+            await send(i, e, ephemeral=False)
         except (RuleError, ValueError, discord.HTTPException) as e:
-            await reply(i, f"Could not claim crew: {e}")
+            await fail(i, "chopper", e)
 
-    @crew.command(name="create", description="Create an original crew")
+    @crew.command(name="create", description="Found your own original crew")
+    @app_commands.describe(
+        roster_size="How many sailors your ship can carry (4–12)",
+        emblem_url="Optional image URL for your Jolly Roger",
+    )
     async def create(
         i: discord.Interaction,
         name: str,
         captain_name: str,
         description: str,
-        colour: str = "#64748b",
-        values: str = "",
-        roster_size: int = 6,
-        jolly_roger_url: str | None = None,
+        roster_size: app_commands.Range[int, 4, 12] = 6,
+        emblem_url: str | None = None,
     ):
         await i.response.defer(ephemeral=True)
         try:
@@ -163,144 +306,284 @@ def make_chopper() -> WorldBot:
                     name,
                     captain_name,
                     description,
-                    colour,
-                    [x.strip() for x in values.split(",") if x.strip()],
                     roster_size,
+                    emblem_url,
                 )
-                row.jolly_roger_url = jolly_roger_url
-                role = await i.guild.create_role(name=name, colour=discord.Colour.from_str(colour))
-                await i.user.add_roles(role)
-                row.role_id = role.id
-                overwrites = {
-                    i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                    role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
-                }
-                channel = await i.guild.create_text_channel(
-                    f"crew-{name.lower().replace(' ', '-')[:70]}",
-                    overwrites=overwrites,
-                    reason="Crew private channel",
-                )
-                row.channel_id = channel.id
-                await db.commit()
-            await reply(
-                i, f"🏴 **{name}** created. Recruit {row.minimum_roster} members within 7 days. {channel.mention}"
+            role = await i.guild.create_role(
+                name=name, colour=discord.Colour.from_str(row.color)
             )
+            await i.user.add_roles(role)
+            overwrites = {
+                i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+            }
+            channel = await i.guild.create_text_channel(
+                f"crew-{name.lower().replace(' ', '-')[:70]}", overwrites=overwrites
+            )
+            async with Session() as db:
+                fresh = await db.get(ServerCrew, row.id)
+                fresh.role_id, fresh.channel_id = role.id, channel.id
+                await db.commit()
+            e = bot_embed(
+                "chopper",
+                f"✨ The **{row.name}** is launched!",
+                f"Captain **{captain_name}** ({i.user.display_name}) at the wheel.\n"
+                f"*{description}*\n\n"
+                f"Recruit **{row.minimum_roster} crewmates within 7 days**. Deck: {channel.mention}",
+            )
+            if emblem_url:
+                e.set_thumbnail(url=emblem_url)
+            await send(i, e, ephemeral=False)
         except (RuleError, ValueError, discord.HTTPException) as e:
-            await reply(i, f"Could not create crew: {e}")
+            await fail(i, "chopper", e)
 
-    @crew.command(name="join", description="Join a crew with room in its roster")
+    @crew.command(name="join", description="Sign aboard a crew")
+    @app_commands.autocomplete(crew_name=ac_server_crews)
     async def join(i: discord.Interaction, crew_name: str):
         await i.response.defer(ephemeral=True)
         try:
             async with Session() as db:
-                row = await db.scalar(
-                    select(ServerCrew).where(
-                        ServerCrew.guild_id == i.guild_id,
-                        func.lower(ServerCrew.name) == crew_name.casefold(),
-                    )
-                )
-                if not row:
-                    raise RuleError("Crew not found.")
-                count = await db.scalar(
-                    select(func.count())
-                    .select_from(CrewMember)
-                    .where(CrewMember.crew_id == row.id, CrewMember.active)
-                )
-                if count >= row.capacity:
-                    raise RuleError("That crew is full.")
-                if await db.scalar(
-                    select(CrewMember.id).where(
-                        CrewMember.guild_id == i.guild_id, CrewMember.user_id == i.user.id
-                    )
-                ):
-                    raise RuleError("You already belong to a crew.")
-                db.add(
-                    CrewMember(
-                        guild_id=i.guild_id,
-                        crew_id=row.id,
-                        user_id=i.user.id,
-                        display_name=i.user.display_name,
-                    )
-                )
-                await db.commit()
-                if row.role_id:
-                    await i.user.add_roles(i.guild.get_role(row.role_id))
-            await reply(i, f"Welcome to **{row.name}**.")
+                row = await join_crew(db, i.guild_id, i.user.id, i.user.display_name, crew_name)
+            if row.role_id and (role := i.guild.get_role(row.role_id)):
+                await i.user.add_roles(role)
+            await send(i, bot_embed("chopper", f"⚓ Welcome aboard the **{row.name}**!"))
         except (RuleError, discord.HTTPException) as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @crew.command(name="channel", description="Create a private text channel for your crew")
-    async def crew_channel(i: discord.Interaction):
+    @crew.command(name="leave", description="Step off your crew's deck")
+    async def leave(i: discord.Interaction):
         await i.response.defer(ephemeral=True)
         try:
             async with Session() as db:
-                crew = await db.scalar(
+                name = await leave_crew(db, i.guild_id, i.user.id)
+                row = await crew_profile(db, i.guild_id, name)
+                role_id = row.role_id if row else None
+            if role_id and (role := i.guild.get_role(role_id)):
+                await i.user.remove_roles(role)
+            await send(i, bot_embed("chopper", f"👋 You stepped off the **{name}**. The sea calls again!"))
+        except RuleError as e:
+            await fail(i, "chopper", e)
+
+    @crew.command(name="profile", description="Show a crew's flag, roster and record")
+    @app_commands.autocomplete(crew_name=ac_server_crews)
+    async def profile(i: discord.Interaction, crew_name: str | None = None):
+        await i.response.defer()
+        async with Session() as db:
+            if crew_name:
+                row = await crew_profile(db, i.guild_id, crew_name)
+            else:
+                member = await db.scalar(
+                    select(CrewMember).where(
+                        CrewMember.guild_id == i.guild_id,
+                        CrewMember.user_id == i.user.id,
+                        CrewMember.active,
+                    )
+                )
+                row = await db.get(ServerCrew, member.crew_id) if member else None
+            if not row:
+                return await fail(i, "chopper", RuleError("Crew not found — try /crew leaderboard."))
+            members = await crew_members(db, row.id)
+            count = len(members)
+        e = bot_embed("chopper", f"🏴‍☠️ {row.name}")
+        if row.jolly_roger_url:
+            e.set_thumbnail(url=row.jolly_roger_url)
+        e.add_field(name="Captain", value=row.captain_name, inline=True)
+        e.add_field(name="State", value=STATE_EMOJI.get(row.state, row.state), inline=True)
+        e.add_field(name="Level", value=row.level.replace("_", " ").title(), inline=True)
+        e.add_field(name="Roster", value=f"{count}/{row.capacity}", inline=True)
+        e.add_field(name="Record", value=f"🏆 {row.wins}W · 💀 {row.losses}L", inline=True)
+        e.add_field(name="War chest", value=f"฿{row.weekly_bp:,}", inline=True)
+        if row.description:
+            e.description = f"*{row.description}*"
+        names = ", ".join(m.display_name for m in members[:12]) or "—"
+        if count > 12:
+            names += f" …and {count - 12} more"
+        e.add_field(name=f"Crew ({count})", value=names[:1024], inline=False)
+        await send(i, e, ephemeral=False)
+
+    @crew.command(name="leaderboard", description="Who rules these seas?")
+    async def leaderboard_cmd(i: discord.Interaction):
+        await i.response.defer()
+        async with Session() as db:
+            rows = await leaderboard(db, i.guild_id)
+        medals = ["🥇", "🥈", "🥉"]
+        lines = [
+            f"{medals[n] if n < 3 else f'`#{n + 1}`'} **{c.name}** — ฿{c.weekly_bp:,} · {c.wins}W/{c.losses}L"
+            for n, c in enumerate(rows)
+        ]
+        e = bot_embed(
+            "chopper",
+            "🏆 Crew leaderboard",
+            "\n".join(lines) if lines else "No crews yet — be the first captain!",
+        )
+        await send(i, e, ephemeral=False)
+
+    @crew.command(name="poach", description="Claim your Davy Back Fight prize: one sailor")
+    async def poach(i: discord.Interaction, member: discord.Member):
+        await i.response.defer()
+        try:
+            async with Session() as db:
+                _, victim, _fight = await poach_member(db, i.guild_id, i.user.id, member.id)
+                new_crew = await db.scalar(
                     select(ServerCrew).where(
                         ServerCrew.guild_id == i.guild_id,
                         ServerCrew.captain_user_id == i.user.id,
                     )
                 )
-                if not crew:
-                    raise RuleError("Only a crew captain can create a crew channel.")
-                if crew.channel_id:
-                    existing = i.guild.get_channel(crew.channel_id)
-                    if existing:
-                        raise RuleError(
-                            f"Your crew already has a channel: {existing.mention}"
-                        )
-                role = i.guild.get_role(crew.role_id)
-                if not role:
-                    role = await i.guild.create_role(
-                        name=crew.name,
-                        colour=discord.Colour.from_str(crew.color or "#64748b"),
-                        reason="Crew channel setup",
-                    )
-                    crew.role_id = role.id
-                overwrites = {
-                    i.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                    role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
-                }
-                channel = await i.guild.create_text_channel(
-                    f"crew-{crew.name.lower().replace(' ', '-')[:70]}",
-                    overwrites=overwrites,
-                    reason="Crew private channel",
-                )
-                crew.channel_id = channel.id
-                await db.commit()
-            await reply(i, f"Private channel created: {channel.mention}")
+            e = bot_embed(
+                "chopper",
+                "🩸 Davy Back stakes collected!",
+                f"**{member.display_name}** is torn from the **{victim.name}** and now sails "
+                f"with the **{new_crew.name}**! The sea shows no mercy.",
+            )
+            await send(i, e, ephemeral=False)
+            if victim.role_id and (role := i.guild.get_role(victim.role_id)):
+                await member.remove_roles(role, reason="Poached after Davy Back Fight")
+            if new_crew.role_id and (role := i.guild.get_role(new_crew.role_id)):
+                await member.add_roles(role, reason="Poached after Davy Back Fight")
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @crew.command(name="recruitment-crisis", description="Open a voluntary Recruitment Fight")
-    async def crisis(i: discord.Interaction, opponent: str):
-        await i.response.defer()
+    @character.command(name="available", description="Open character slots in your crew")
+    async def characters(i: discord.Interaction):
+        await i.response.defer(ephemeral=True)
         async with Session() as db:
-            own = await db.scalar(
-                select(ServerCrew).where(
-                    ServerCrew.guild_id == i.guild_id, ServerCrew.captain_user_id == i.user.id
+            member = await db.scalar(
+                select(CrewMember).where(
+                    CrewMember.guild_id == i.guild_id,
+                    CrewMember.user_id == i.user.id,
+                    CrewMember.active,
                 )
             )
-            other = await db.scalar(
-                select(ServerCrew).where(
-                    ServerCrew.guild_id == i.guild_id,
-                    func.lower(ServerCrew.name) == opponent.casefold(),
+            crew = await db.get(ServerCrew, member.crew_id) if member else None
+            if not crew:
+                return await fail(i, "chopper", RuleError("Join a crew first with /crew join."))
+            if not crew.canon_crew_id:
+                return await send(
+                    i,
+                    bot_embed("chopper", "🎨 Original crew", "Your crew invents its own characters — use /character create."),
                 )
+            rows = (
+                await db.scalars(
+                    select(CanonCharacter).where(
+                        CanonCharacter.crew_id == crew.canon_crew_id, CanonCharacter.selectable
+                    )
+                )
+            ).all()
+            used = set(
+                (
+                    await db.scalars(
+                        select(CharacterAssignment.character_id).where(
+                            CharacterAssignment.guild_id == i.guild_id,
+                            CharacterAssignment.released_at.is_(None),
+                        )
+                    )
+                ).all()
             )
-            try:
-                if not own or not other:
-                    raise RuleError("Captain or opponent crew not found.")
-                f = await challenge(
-                    db, i.guild_id, own.id, other.id, "recruitment", "recruitment_right"
-                )
-                await reply(
-                    i, f"Recruitment Fight #{f.id} opened. Any invitation remains voluntary.", False
-                )
-            except RuleError as e:
-                await reply(i, str(e))
+        lines = [
+            f"{'✅' if c.id not in used else '🔒'} **{c.name}** — {c.role}" for c in rows
+        ]
+        await send(
+            i,
+            bot_embed("chopper", f"🎭 {crew.name} — open roles", "\n".join(lines) or "All slots taken!"),
+        )
 
-    @alliance.command(
-        name="propose", description="Propose an official alliance of two to four crews"
-    )
+    @character.command(name="select", description="Claim an open canon character")
+    @app_commands.autocomplete(name=ac_open_characters)
+    async def choose(i: discord.Interaction, name: str):
+        await i.response.defer(ephemeral=True)
+        try:
+            async with Session() as db:
+                ch = await db.scalar(
+                    select(CanonCharacter).where(
+                        func.lower(CanonCharacter.name) == name.casefold()
+                    )
+                )
+                if not ch:
+                    raise RuleError("Pick a character from /character available.")
+                await select_character(db, i.guild_id, i.user.id, ch.id)
+            await send(
+                i,
+                bot_embed("chopper", f"🎭 You are now **{ch.name}**!", f"Role: **{ch.role}**. Play it proud!"),
+            )
+        except RuleError as e:
+            await fail(i, "chopper", e)
+
+    @character.command(name="create", description="Create your original character (custom crews)")
+    async def create_character(i: discord.Interaction, name: str, position: str):
+        await i.response.defer(ephemeral=True)
+        async with Session() as db:
+            member = await db.scalar(
+                select(CrewMember).where(
+                    CrewMember.guild_id == i.guild_id,
+                    CrewMember.user_id == i.user.id,
+                    CrewMember.active,
+                )
+            )
+            crew_row = await db.get(ServerCrew, member.crew_id) if member else None
+            if not crew_row or crew_row.canon_crew_id:
+                return await fail(
+                    i, "chopper", RuleError("Original characters belong to custom crews only.")
+                )
+            existing = await db.scalar(
+                select(CharacterAssignment.id).where(
+                    CharacterAssignment.guild_id == i.guild_id,
+                    CharacterAssignment.user_id == i.user.id,
+                    CharacterAssignment.released_at.is_(None),
+                )
+            )
+            if existing:
+                return await fail(i, "chopper", RuleError("You already have a primary character."))
+            duplicate = await db.scalar(
+                select(CharacterAssignment.id).where(
+                    CharacterAssignment.guild_id == i.guild_id,
+                    func.lower(CharacterAssignment.original_name) == name.casefold(),
+                    CharacterAssignment.released_at.is_(None),
+                )
+            )
+            if duplicate:
+                return await fail(i, "chopper", RuleError("That name is already sailing these seas."))
+            db.add(
+                CharacterAssignment(
+                    guild_id=i.guild_id,
+                    crew_id=crew_row.id,
+                    user_id=i.user.id,
+                    original_name=name,
+                    position=position,
+                )
+            )
+            await db.commit()
+        await send(
+            i,
+            bot_embed("chopper", f"🌟 **{name}** joins the story!", f"Position: **{position}**"),
+        )
+
+    @character.command(name="suggest", description="Chopper suggests a role for you")
+    @app_commands.describe(interests="Comma separated: helpful, organiser, creative, competitive, research")
+    async def suggest(i: discord.Interaction, interests: str):
+        await i.response.defer(ephemeral=True)
+        from .services import role_suggestions
+
+        async with Session() as db:
+            m = await db.scalar(
+                select(CrewMember).where(
+                    CrewMember.guild_id == i.guild_id, CrewMember.user_id == i.user.id
+                )
+            )
+            score = m.contribution_score if m else 0
+        picks = role_suggestions(interests.split(","), score)
+        await send(
+            i,
+            bot_embed(
+                "chopper",
+                "🩺 Chopper's advice",
+                "With your interests I'd try: **"
+                + "** or **".join(picks)
+                + "**. The final choice is yours!",
+            ),
+        )
+
+    @alliance.command(name="propose", description="Propose an alliance (2–4 crews)")
     async def propose_alliance(i: discord.Interaction, name: str, invited_crews: str):
         await i.response.defer()
         try:
@@ -311,7 +594,7 @@ def make_chopper() -> WorldBot:
                     )
                 )
                 if not own:
-                    raise RuleError("Only a recognised captain can propose an alliance.")
+                    raise RuleError("Only a captain can propose an alliance.")
                 names = [x.strip().casefold() for x in invited_crews.split(",") if x.strip()]
                 targets = (
                     await db.scalars(
@@ -336,7 +619,7 @@ def make_chopper() -> WorldBot:
                     )
                 ).all()
                 if any(x in active_members for x in unique):
-                    raise RuleError("One of these crews already has an active alliance.")
+                    raise RuleError("One of these crews already sails under an alliance flag.")
                 row = Alliance(guild_id=i.guild_id, name=name)
                 db.add(row)
                 await db.flush()
@@ -349,16 +632,18 @@ def make_chopper() -> WorldBot:
                             joined_at=datetime.now(UTC) if cid == own.id else None,
                         )
                     )
+                invited_names = ", ".join(x.name for x in targets)
                 await db.commit()
-            await reply(
-                i,
-                f"Alliance **{name}** proposed. Every invited captain must use `/alliance accept {row.id}`.",
-                False,
+            e = bot_embed(
+                "chopper",
+                f"🤝 **{name}** — alliance proposed!",
+                f"Invited: {invited_names}\nEvery captain must accept with `/alliance accept {row.id}`.",
             )
+            await send(i, e, ephemeral=False)
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @alliance.command(name="accept", description="Accept an alliance invitation as captain")
+    @alliance.command(name="accept", description="Accept an alliance invitation (captains)")
     async def accept_alliance(i: discord.Interaction, alliance_id: int):
         await i.response.defer()
         try:
@@ -389,133 +674,19 @@ def make_chopper() -> WorldBot:
                 if not pending:
                     row.status = "active"
                 await db.commit()
-            await reply(i, f"**{own.name}** accepted. Alliance status: {row.status}.", False)
+            state = "⚔️ **ACTIVE** — allied crews sail together!" if row.status == "active" else "Still waiting on other captains…"
+            await send(
+                i,
+                bot_embed("chopper", f"🤝 {own.name} signs the pact!", state),
+                ephemeral=False,
+            )
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @character.command(name="available", description="Show open characters in your crew")
-    async def characters(i: discord.Interaction):
-        await i.response.defer(ephemeral=True)
-        async with Session() as db:
-            m = await db.scalar(
-                select(CrewMember).where(
-                    CrewMember.guild_id == i.guild_id, CrewMember.user_id == i.user.id
-                )
-            )
-            c = await db.get(ServerCrew, m.crew_id) if m else None
-            if not c or not c.canon_crew_id:
-                return await reply(i, "Your crew uses original characters.")
-            chars = (
-                await db.scalars(
-                    select(CanonCharacter).where(
-                        CanonCharacter.crew_id == c.canon_crew_id, CanonCharacter.selectable
-                    )
-                )
-            ).all()
-            from .models import CharacterAssignment
-
-            used = set(
-                (
-                    await db.scalars(
-                        select(CharacterAssignment.character_id).where(
-                            CharacterAssignment.guild_id == i.guild_id,
-                            CharacterAssignment.released_at.is_(None),
-                        )
-                    )
-                ).all()
-            )
-        await reply(
-            i,
-            f"**{c.name}**\n"
-            + "\n".join(
-                f"{x.role}: {x.name} — {'Claimed' if x.id in used else 'Available'}" for x in chars
-            ),
-        )
-
-    @character.command(name="select", description="Select an open canonical character")
-    async def choose(i: discord.Interaction, name: str):
-        await i.response.defer(ephemeral=True)
-        try:
-            async with Session() as db:
-                ch = await db.scalar(
-                    select(CanonCharacter).where(func.lower(CanonCharacter.name) == name.casefold())
-                )
-                if not ch:
-                    raise RuleError("Character not found.")
-                await select_character(db, i.guild_id, i.user.id, ch.id)
-            await reply(i, f"You now play **{ch.name}**, {ch.role}.")
-        except RuleError as e:
-            await reply(i, str(e))
-
-    @character.command(
-        name="create", description="Create your primary original character in a custom crew"
-    )
-    async def create_character(i: discord.Interaction, name: str, position: str):
-        await i.response.defer(ephemeral=True)
-        from .models import CharacterAssignment
-
-        async with Session() as db:
-            member = await db.scalar(
-                select(CrewMember).where(
-                    CrewMember.guild_id == i.guild_id,
-                    CrewMember.user_id == i.user.id,
-                    CrewMember.active,
-                )
-            )
-            crew_row = await db.get(ServerCrew, member.crew_id) if member else None
-            if not crew_row or crew_row.canon_crew_id:
-                return await reply(i, "Original characters are for custom crews only.")
-            existing = await db.scalar(
-                select(CharacterAssignment.id).where(
-                    CharacterAssignment.guild_id == i.guild_id,
-                    CharacterAssignment.user_id == i.user.id,
-                    CharacterAssignment.released_at.is_(None),
-                )
-            )
-            if existing:
-                return await reply(i, "You already have a primary character.")
-            duplicate = await db.scalar(
-                select(CharacterAssignment.id).where(
-                    CharacterAssignment.guild_id == i.guild_id,
-                    func.lower(CharacterAssignment.original_name) == name.casefold(),
-                    CharacterAssignment.released_at.is_(None),
-                )
-            )
-            if duplicate:
-                return await reply(i, "That original character name is already in use.")
-            db.add(
-                CharacterAssignment(
-                    guild_id=i.guild_id,
-                    crew_id=crew_row.id,
-                    user_id=i.user.id,
-                    original_name=name,
-                    position=position,
-                )
-            )
-            await db.commit()
-        await reply(i, f"Original character **{name}** created as **{position}**.")
-
-    @character.command(
-        name="suggest", description="Get role suggestions without automatic senior assignment"
-    )
-    async def suggest(i: discord.Interaction, interests: str):
-        await i.response.defer(ephemeral=True)
-        async with Session() as db:
-            m = await db.scalar(
-                select(CrewMember).where(
-                    CrewMember.guild_id == i.guild_id, CrewMember.user_id == i.user.id
-                )
-            )
-            score = m.contribution_score if m else 0
-        await reply(
-            i,
-            "Chopper suggests: "
-            + ", ".join(role_suggestions(interests.split(","), score))
-            + ". The final choice is yours.",
-        )
-
-    @davy.command(name="challenge", description="Challenge a fairly matched crew")
-    async def fight(i: discord.Interaction, defender: str, reward: str = "recognition"):
+    @davy.command(name="challenge", description="Challenge another crew to a Davy Back Fight")
+    @app_commands.autocomplete(defender=ac_server_crews)
+    @app_commands.choices(stake=STAKE_CHOICES)
+    async def fight(i: discord.Interaction, defender: str, stake: app_commands.Choice[str]):
         await i.response.defer()
         try:
             async with Session() as db:
@@ -530,33 +701,71 @@ def make_chopper() -> WorldBot:
                         func.lower(ServerCrew.name) == defender.casefold(),
                     )
                 )
-                if not a or not b:
-                    raise RuleError("Captain or defender not found.")
-                f = await challenge(db, i.guild_id, a.id, b.id, reward=reward)
-            await reply(
-                i,
-                f"⚔️ Fight #{f.id}: deposits {f.challenger_deposit}/{f.defender_deposit} BP; {f.equalized_size} competitors per side.",
-                False,
+                if not a:
+                    raise RuleError("Only captains can throw down the challenge.")
+                if not b:
+                    raise RuleError("Defender crew not found.")
+                if a.id == b.id:
+                    raise RuleError("You can't challenge your own ship… probably.")
+                f = await challenge(db, i.guild_id, a.id, b.id, stake.value)
+            stake_text = {
+                "berries": f"💰 **{f.pot} BP** escrowed per side — winner takes the pot!",
+                "crew_member": "🩸 **CREW STAKES** — winner may poach one sailor (48h window)!",
+                "bragging_rights": "🎺 Pure pride on the line.",
+            }[f.stake]
+            note = (
+                "\n⚡ The defender is **vulnerable** — this fight starts immediately!"
+                if f.mandatory
+                else "\n⏳ Waiting for the defender's captain to `/davy accept`."
             )
+            e = bot_embed(
+                "chopper",
+                f"⚔️ Davy Back Fight #{f.id}!",
+                f"**{a.name}** vs **{b.name}**\n{stake_text}{note}",
+            )
+            await send(i, e, ephemeral=False)
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @davy.command(name="accept", description="Accept a pending challenge as the defending captain")
+    @davy.command(name="board", description="See every fight now brewing")
+    async def davy_board(i: discord.Interaction):
+        await i.response.defer()
+        async with Session() as db:
+            rows = await open_fights(db, i.guild_id)
+        lines = []
+        for f, a, b in rows:
+            state = "🤝 awaiting accept" if f.state == "pending" else "⚔️ preparing"
+            lines.append(
+                f"**#{f.id}** {a} vs {b} — {state} · stake: {f.stake.replace('_', ' ')}"
+            )
+        e = bot_embed(
+            "chopper", "⚔️ Fight board", "\n".join(lines) or "Quiet seas. No fights brewing."
+        )
+        await send(i, e, ephemeral=False)
+
+    @davy.command(name="accept", description="Accept a challenge (defending captain)")
     async def accept(i: discord.Interaction, fight_id: int):
         await i.response.defer()
         try:
             async with Session() as db:
                 row = await accept_fight(db, i.guild_id, fight_id, i.user.id)
-            await reply(i, f"Fight #{row.id} accepted. Both crews have 48 hours to prepare.", False)
+                challenger = await db.get(ServerCrew, row.challenger_id)
+            await send(
+                i,
+                bot_embed(
+                    "chopper",
+                    f"⚔️ Fight #{row.id} is ON!",
+                    f"**{challenger.name}** vs your crew — 48 hours to prepare. Good luck!",
+                ),
+                ephemeral=False,
+            )
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @davy.command(
-        name="result", description="Staff: record the reviewed winner and settle deposits"
-    )
+    @davy.command(name="result", description="Staff: record the winner")
     async def result(i: discord.Interaction, fight_id: int, winner_crew: str):
         if not staff(i):
-            return await reply(i, "This command requires staff authority.")
+            return await fail(i, "chopper", RuleError("This command requires staff authority."))
         await i.response.defer()
         try:
             async with Session() as db:
@@ -569,53 +778,53 @@ def make_chopper() -> WorldBot:
                 if not winner:
                     raise RuleError("Winner crew not found.")
                 row = await complete_fight(db, i.guild_id, fight_id, winner.id)
-            await reply(
+            extra = (
+                "\n🩸 The winner has **48 hours to /crew poach** a sailor!"
+                if row.stake == "crew_member"
+                else ""
+            )
+            await send(
                 i,
-                f"Fight #{row.id} settled. Deposits and recovery protection were applied; Morgans has a draft report.",
-                False,
+                bot_embed("chopper", f"🏆 {winner.name} win fight #{row.id}!", extra),
+                ephemeral=False,
             )
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "chopper", e)
 
-    @country.command(
-        name="affiliate",
-        description="Opt into one country for this season; no precise location is stored",
-    )
-    async def affiliate(
-        i: discord.Interaction, country_name: str, season: str, public_on_map: bool = False
-    ):
-        await i.response.defer(ephemeral=True)
-        c = pycountry.countries.lookup(country_name) if country_name else None
-        try:
-            if not c:
-                raise RuleError("Unknown country.")
-            async with Session() as db:
-                await affiliate_country(db, i.guild_id, i.user.id, c.alpha_2, season, public_on_map)
-            await reply(
-                i,
-                f"Affiliated with {c.name} for {season}. This is a fictional server game, not a political claim.",
-            )
-        except (RuleError, LookupError) as e:
-            await reply(i, str(e))
-
-    @country.command(name="score", description="Staff: set a crew's weekly influence inputs")
-    async def score_country(
-        i: discord.Interaction,
-        crew_name: str,
-        country_name: str,
-        season: str,
-        verified_work: float = 0.0,
-        contributions: float = 0.0,
-        events: float = 0.0,
-        community: float = 0.0,
-    ):
-        if not staff(i):
-            return await reply(i, "This command requires staff authority.")
+    @country.command(name="affiliate", description="Pick your country for the world map game")
+    @app_commands.describe(public_on_map="Show an anonymous count for your country on the public map")
+    async def affiliate(i: discord.Interaction, country_name: str, public_on_map: bool = False):
         await i.response.defer(ephemeral=True)
         try:
             c = pycountry.countries.lookup(country_name)
         except LookupError:
-            return await reply(i, "Unknown country.")
+            return await fail(i, "chopper", RuleError("Unknown country — try an English name like 'Japan'."))
+        try:
+            async with Session() as db:
+                await affiliate_country(db, i.guild_id, i.user.id, c.alpha_2, public_on_map)
+            await send(
+                i,
+                bot_embed(
+                    "chopper",
+                    f"🗺️ {c.name} joins the game!",
+                    f"You represent **{c.name}**. Fictional server game — never real politics.",
+                ),
+            )
+        except RuleError as e:
+            await fail(i, "chopper", e)
+
+    @country.command(name="score", description="Staff: set a crew's influence in a country")
+    @app_commands.autocomplete(crew_name=ac_server_crews)
+    async def score_country(
+        i: discord.Interaction, crew_name: str, country_name: str, influence: float
+    ):
+        if not staff(i):
+            return await fail(i, "chopper", RuleError("This command requires staff authority."))
+        await i.response.defer(ephemeral=True)
+        try:
+            c = pycountry.countries.lookup(country_name)
+        except LookupError:
+            return await fail(i, "chopper", RuleError("Unknown country."))
         async with Session() as db:
             crew_row = await db.scalar(
                 select(ServerCrew).where(
@@ -624,41 +833,32 @@ def make_chopper() -> WorldBot:
                 )
             )
             if not crew_row:
-                return await reply(i, "Crew not found.")
-            row = await db.scalar(
-                select(CountryInfluence).where(
-                    CountryInfluence.guild_id == i.guild_id,
-                    CountryInfluence.season == season,
-                    CountryInfluence.country_code == c.alpha_2,
-                    CountryInfluence.crew_id == crew_row.id,
-                )
-            )
-            if not row:
-                row = CountryInfluence(
-                    guild_id=i.guild_id, season=season, country_code=c.alpha_2, crew_id=crew_row.id
-                )
-                db.add(row)
-            row.verified_work = verified_work
-            row.contributions = contributions
-            row.events = events
-            row.community = community
-            await db.commit()
-        await reply(i, f"Influence inputs recorded for **{crew_row.name}** in {c.name}.")
+                return await fail(i, "chopper", RuleError("Crew not found."))
+            await set_influence(db, i.guild_id, crew_row.id, c.alpha_2, influence)
+        await send(
+            i,
+            bot_embed(
+                "chopper",
+                "📊 Influence recorded",
+                f"**{crew_row.name}** → {c.emoji if hasattr(c, 'emoji') else ''} {c.name}: **{influence}**",
+            ),
+        )
 
-    @country.command(
-        name="close-week", description="Staff: resolve weekly fictional territory states"
-    )
-    async def close_week(i: discord.Interaction, season: str):
+    @country.command(name="close-week", description="Staff: resolve the weekly map")
+    async def close_week(i: discord.Interaction):
         if not staff(i):
-            return await reply(i, "This command requires staff authority.")
+            return await fail(i, "chopper", RuleError("This command requires staff authority."))
         await i.response.defer()
         async with Session() as db:
-            results = await resolve_territories(db, i.guild_id, season)
-        await reply(
-            i,
-            f"Resolved {len(results)} country states for {season}. This remains a fictional server game.",
-            False,
+            results = await resolve_territories(db, i.guild_id)
+        marks = {"pirate_territory": "🏴‍☠️", "contested": "⚔️", "alliance_sphere": "🤝", "world_government": "🏛️"}
+        lines = [f"{marks.get(s, '•')} `{code}` → {s.replace('_', ' ')}" for code, s, _ in results][:20]
+        e = bot_embed(
+            "chopper",
+            "🗺️ Map resolved",
+            "\n".join(lines) or "No influence recorded this week.",
         )
+        await send(i, e, ephemeral=False)
 
     @tasks.loop(hours=6)
     async def roster_audit():
@@ -670,49 +870,65 @@ def make_chopper() -> WorldBot:
     async def before_audit():
         await bot.wait_until_ready()
 
-    bot.tree.add_command(crew)
-    bot.tree.add_command(character)
-    bot.tree.add_command(alliance)
-    bot.tree.add_command(country)
-    bot.tree.add_command(davy)
+    for group in (crew, character, alliance, country, davy):
+        bot.tree.add_command(group)
     bot.background_loops.append(roster_audit)
     return bot
 
 
-def make_morgans() -> WorldBot:
-    bot = WorldBot("Morgans")
-    news = app_commands.Group(name="news", description="Public records and BIG NEWS")
+# ------------------------------------------------------------------- Morgans
 
-    @bot.tree.command(name="lore", description="Look up anime-safe canonical crew knowledge")
+
+def journal_embed() -> discord.Embed:
+    e = discord.Embed(
+        title="🗞️ THE WORLD ECONOMIC JOURNAL",
+        colour=0xD4AF37,
+    )
+    e.set_author(name="BIG NEWS MORGENS ✍️")
+    return e
+
+
+def make_morgans() -> WorldBot:
+    bot = WorldBot("morgans", "Morgans")
+    news = app_commands.Group(name="news", description="Read and print the news")
+    bounty = app_commands.Group(name="bounty", description="Wanted posters")
+
+    @bot.tree.command(name="lore", description="Morgans' dossier on any canon crew")
+    @app_commands.autocomplete(crew_name=ac_canon_crews)
     async def lore(i: discord.Interaction, crew_name: str):
         await i.response.defer(ephemeral=True)
         async with Session() as db:
             c = await db.scalar(
-                select(CanonCrew).where(func.lower(CanonCrew.official_name) == crew_name.casefold())
+                select(CanonCrew).where(
+                    func.lower(CanonCrew.official_name) == crew_name.casefold()
+                )
             )
             chars = (
                 (
                     await db.scalars(
                         select(CanonCharacter).where(
-                            CanonCharacter.crew_id == c.id, CanonCharacter.spoiler_level == "anime"
+                            CanonCharacter.crew_id == c.id,
+                            CanonCharacter.spoiler_level == "anime",
                         )
                     )
                 ).all()
                 if c
                 else []
             )
-        await reply(
-            i,
-            (
-                f"**{c.official_name}** — {c.canon_status}\nCaptain: {c.captain_name}\nShips: {', '.join(c.ships) or 'Unknown'}\nMembers: "
-                + ", ".join(x.name for x in chars)
-                + f"\nVerified: {c.verified_on} · Source: {c.canon_source}"
-            )
-            if c
-            else "No canon record found.",
-        )
+        if not c:
+            return await fail(i, "morgans", RuleError("No canon record found — check the spelling!"))
+        e = bot_embed("morgans", f"📰 DOSSIER: {c.official_name}")
+        if c.jolly_roger_url:
+            e.set_thumbnail(url=c.jolly_roger_url)
+        e.add_field(name="🧭 Captain", value=c.captain_name or "Unknown", inline=True)
+        e.add_field(name="🚢 Ship(s)", value=", ".join(c.ships) or "Unknown", inline=True)
+        e.add_field(name="📜 Status", value=c.canon_status.title(), inline=True)
+        members = ", ".join(x.name for x in chars) or "No named members on record"
+        e.add_field(name="👥 Known members", value=members[:1024], inline=False)
+        e.set_footer(text=f"Verified {c.verified_on} · {c.canon_source}")
+        await send(i, e)
 
-    @news.command(name="latest", description="Read Morgans' latest published headlines")
+    @news.command(name="latest", description="Read Morgans' latest front page")
     async def latest(i: discord.Interaction):
         await i.response.defer()
         async with Session() as db:
@@ -724,49 +940,106 @@ def make_morgans() -> WorldBot:
                     .limit(5)
                 )
             ).all()
-        await reply(
-            i,
-            "🗞️ **BIG NEWS**\n" + "\n".join(f"• {x.headline}" for x in rows)
-            if rows
-            else "No published stories yet.",
-            False,
-        )
+        if not rows:
+            return await send(
+                i,
+                bot_embed("morgans", "🗞️ Empty presses", "No stories published yet — the world waits!"),
+                ephemeral=False,
+            )
+        e = journal_embed()
+        category_emoji = {
+            "davy_back": "⚔️",
+            "territory": "🗺️",
+            "crew": "🏴‍☠️",
+            "bounty": "☠️",
+        }
+        for n, x in enumerate(rows, 1):
+            emoji = category_emoji.get(x.category, "📌")
+            e.add_field(
+                name=f"{emoji} {x.headline}"[:256],
+                value=(x.body[:300] + ("…" if len(x.body) > 300 else "")) or "—",
+                inline=False,
+            )
+        await send(i, e, ephemeral=False)
 
-    @news.command(name="publish", description="Staff: review and publish a draft story")
+    @news.command(name="publish", description="Staff: print a draft story")
     async def publish(i: discord.Interaction, article_id: int):
         if not staff(i):
-            return await reply(i, "This command requires staff authority.")
+            return await fail(i, "morgans", RuleError("This command requires staff authority."))
         await i.response.defer()
         async with Session() as db:
             row = await db.get(Article, article_id)
             if not row or row.guild_id != i.guild_id:
-                return await reply(i, "Draft not found.")
+                return await fail(i, "morgans", RuleError("Draft not found."))
             row.published = True
             row.published_at = datetime.now(UTC)
             await db.commit()
-        await reply(i, f"🗞️ **{row.headline}**\n{row.body}", False)
+        e = discord.Embed(title=f"🚨 {row.headline}"[:256], description=row.body, colour=0xE63946)
+        e.set_author(name="EXTRA! EXTRA! — BIG NEWS MORGENS")
+        e.set_footer(text=f"Printed by {i.user.display_name} · read more at {settings().public_base_url}")
+        e.timestamp = row.published_at
+        await send(i, e, ephemeral=False)
 
-    bot.tree.add_command(news)
+    @bounty.command(name="board", description="The current wanted list")
+    async def bounty_board_cmd(i: discord.Interaction):
+        await i.response.defer()
+        async with Session() as db:
+            rows = await bounty_board(db, i.guild_id)
+        medals = ["🥇", "🥈", "🥉"]
+        lines = [
+            f"{medals[n] if n < 3 else f'`#{n + 1}`'} **฿{b.amount:,}** — {b.member_name}\n"
+            f"> *{b.reason}*"
+            for n, b in enumerate(rows)
+        ]
+        e = bot_embed(
+            "morgans",
+            "☠️ WANTED — DEAD OR ALIVE",
+            "\n".join(lines) if lines else "No bounties posted. Suspiciously peaceful…",
+        )
+        e.colour = 0xD4AF37
+        await send(i, e, ephemeral=False)
+
+    for group in (news, bounty):
+        bot.tree.add_command(group)
     return bot
 
 
+# ----------------------------------------------------------------------- Imu
+
+
 def make_imu() -> WorldBot:
-    bot = WorldBot("Imu")
+    bot = WorldBot("imu", "Imu")
     wg = app_commands.Group(name="government", description="Staff-only World Government actions")
 
-    @wg.command(name="bounty", description="Issue a staff-reviewed bounty")
+    @wg.command(name="bounty", description="Post a wanted poster")
     async def bounty(i: discord.Interaction, member: discord.Member, amount: int, reason: str):
         if not staff(i):
-            return await reply(i, "This command requires staff authority.")
+            return await fail(i, "imu", RuleError("This command requires staff authority."))
         await i.response.defer()
         async with Session() as db:
-            await issue_bounty(db, i.guild_id, member.id, amount, reason, i.user.id)
-        await reply(i, f"☠️ New bounty for {member.mention}: **฿{amount:,}** — {reason}", False)
+            poster_face = str(member.display_avatar.replace(size=512, format="png"))
+            await issue_bounty(
+                db, i.guild_id, member.id, member.display_name, amount, reason, i.user.id,
+                avatar_url=poster_face,
+            )
+        e = discord.Embed(
+            title="☠️ WANTED — DEAD OR ALIVE", colour=0xD4AF37,
+            description=f"**{member.mention}**\n\n**฿{amount:,}**\n\n*{reason}*",
+        )
+        e.set_author(name="WORLD GOVERNMENT DECREE")
+        e.set_footer(text="Claimed by the World Economic Journal · /bounty board")
+        await send(i, e, ephemeral=False)
 
-    @wg.command(name="emergency", description="Declare a limited, fair vulnerability window")
-    async def emergency(i: discord.Interaction, crew_name: str, reason: str, hours: int = 72):
+    @wg.command(name="emergency", description="Declare a limited vulnerability window")
+    @app_commands.autocomplete(crew_name=ac_server_crews)
+    async def emergency(
+        i: discord.Interaction,
+        crew_name: str,
+        reason: str,
+        hours: app_commands.Range[int, 24, 168] = 72,
+    ):
         if not staff(i):
-            return await reply(i, "This command requires staff authority.")
+            return await fail(i, "imu", RuleError("This command requires staff authority."))
         await i.response.defer()
         try:
             async with Session() as db:
@@ -779,13 +1052,15 @@ def make_imu() -> WorldBot:
                 if not crew:
                     raise RuleError("Crew not found.")
                 await declare_emergency(db, i.guild_id, crew.id, reason, i.user.id, hours)
-            await reply(
-                i,
-                f"⚖️ Limited Grand Line emergency declared for **{crew.name}** ({hours}h). Equal teams and staff review apply.",
-                False,
+            e = bot_embed(
+                "imu",
+                "🌑 A shadow falls…",
+                f"**{crew.name}** is declared **vulnerable for {hours}h**.\n> *{reason}*\n\n"
+                "Equal teams. One defence per fortnight. The throne watches.",
             )
+            await send(i, e, ephemeral=False)
         except RuleError as e:
-            await reply(i, str(e))
+            await fail(i, "imu", e)
 
     bot.tree.add_command(wg)
     return bot

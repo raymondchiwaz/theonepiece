@@ -48,21 +48,35 @@ The credentials are configured but deliberately not used for any bot action yet;
 
 Chopper:
 
-- `/crew available`, `/crew claim`, `/crew create`, `/crew join`, `/crew recruitment-crisis`
+- `/crew available`, `/crew claim`, `/crew create`, `/crew join`, `/crew leave`
+- `/crew profile`, `/crew leaderboard`, `/crew poach`
 - `/character available`, `/character select`, `/character create`, `/character suggest`
 - `/alliance propose`, `/alliance accept`
-- `/davy challenge`, `/davy accept`, `/davy result` (result is staff-only)
+- `/davy challenge`, `/davy accept`, `/davy board`, `/davy result` (result is staff-only)
 - `/country affiliate`, `/country score`, `/country close-week` (scoring/closure are staff-only)
 
 Morgans:
 
 - `/lore`
 - `/news latest`, `/news publish` (publishing is staff-only)
+- `/bounty board`
 
 Imu (staff only):
 
 - `/government bounty`
 - `/government emergency`
+
+## How to play (the short version)
+
+1. **Claim a flag** — `/crew claim` a canon crew or `/crew create` your own. You get a role and a private deck channel instantly.
+2. **Pick your character** — canon crews offer their anime-safe members as playable slots.
+3. **Fight Davy Back style** — `/davy challenge` with one of three stakes:
+   - *Berries*: 50 BP escrowed per side, winner takes the pot.
+   - *Crew member*: winner may `/crew poach` one sailor from the loser within 48 hours. Yes, really.
+   - *Bragging rights*: pride only.
+4. **Rule the seas** — wins, losses and war chests show on `/crew leaderboard`; every result is drafted as a Morgans story.
+
+Undermanned or inactive crews become *vulnerable* — anyone can challenge them without acceptance (once per fortnight). Losers get 3 days of recovery protection. That's the whole rulebook.
 
 ## Canon data
 
@@ -82,16 +96,19 @@ Do not scrape or republish copyrighted wiki text or images. Store short factual 
 
 ## Scheduled operations
 
-Run `weekly_maintenance(session, guild_id)` after roster scoring and `resolve_territories(session, guild_id, season)` after the weekly contribution cutoff. They enforce the seven-day understaffing window, two-week inactivity window, influence weights, representation eligibility, and territory threshold. In production, call them from your existing scheduler/worker and publish reviewed `Article` rows after each result.
+Run `weekly_maintenance(session, guild_id)` after roster scoring and `resolve_territories(session, guild_id)` after the weekly contribution cutoff. They enforce the seven-day understaffing window, two-week inactivity window, influence weights, representation eligibility, and territory threshold. In production, call them from your existing scheduler/worker and publish reviewed `Article` rows after each result.
 
 ## Safety invariants
 
 - Canon characters are unique per guild and restricted to their claimed canon crew.
 - Captain slots are assigned at claim time; senior slots can require contribution points.
 - Canon names are unique and custom names are rejected at 82% similarity.
-- Match tiers, 15% rating gap, two-person lineup gap, deposits, protection and 30-day rematch cooldown are enforced transactionally.
-- Recruitment rights never transfer a Discord member automatically.
+- Berry stakes are escrowed transactionally; losers get 3 days of protection and vulnerable crews defend at most once per fortnight.
+- Poaching is limited to one sailor per crew_member fight, within 48 hours, never a captain.
+- Recruitment rights never transfer a Discord member automatically — poaching moves the row, the sailor keeps their voice.
 - Government emergencies are limited to 24–168 hours and record fair terms.
 - Public APIs return only aggregate opted-in representative counts—not user IDs.
+
+Existing SQLite databases auto-migrate on startup (new columns added; stale weekly-influence scratch tables are reset).
 
 The schema also includes membership history, rounds/stakes, alliance history, contributions, territory history, consent, articles and government actions so the MVP can grow without replacing its data model.

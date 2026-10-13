@@ -48,10 +48,7 @@ class Spoiler(StrEnum):
 class FightState(StrEnum):
     PENDING = "pending"
     PREPARING = "preparing"
-    ACTIVE = "active"
-    REVIEW = "review"
     COMPLETE = "complete"
-    REJECTED = "rejected"
 
 
 class CanonCrew(Base):
@@ -139,6 +136,8 @@ class ServerCrew(Base):
     role_id: Mapped[int | None] = mapped_column(BigInteger)
     channel_id: Mapped[int | None] = mapped_column(BigInteger)
     weekly_bp: Mapped[int] = mapped_column(default=0)
+    wins: Mapped[int] = mapped_column(default=0)
+    losses: Mapped[int] = mapped_column(default=0)
     legendary_flag: Mapped[bool] = mapped_column(default=False)
     provisional_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     vulnerable_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -180,48 +179,22 @@ class CharacterAssignment(Base):
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class CrewRating(Base):
-    __tablename__ = "crew_ratings"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    crew_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"), unique=True)
-    seasonal_bp: Mapped[float] = mapped_column(default=0)
-    event_score: Mapped[float] = mapped_column(default=0)
-    roster_score: Mapped[float] = mapped_column(default=0)
-    match_score: Mapped[float] = mapped_column(default=0)
-    rating: Mapped[float] = mapped_column(default=0)
-    tier: Mapped[str] = mapped_column(String(30), default="bronze")
-    calculated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-
-
 class DavyFight(Base):
     __tablename__ = "davy_fights"
     id: Mapped[int] = mapped_column(primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger)
     challenger_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
     defender_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
-    kind: Mapped[str] = mapped_column(String(30), default="standard")
-    reward: Mapped[str] = mapped_column(String(50), default="recognition")
+    stake: Mapped[str] = mapped_column(String(30), default="berries")
     state: Mapped[str] = mapped_column(String(20), default=FightState.PENDING)
     mandatory: Mapped[bool] = mapped_column(default=False)
-    challenger_deposit: Mapped[int] = mapped_column(default=0)
-    defender_deposit: Mapped[int] = mapped_column(default=0)
+    pot: Mapped[int] = mapped_column(default=0)
     equalized_size: Mapped[int] = mapped_column(default=0)
     prepare_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     winner_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
-    disputed: Mapped[bool] = mapped_column(default=False)
+    poached: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
-class FightRound(Base):
-    __tablename__ = "fight_rounds"
-    __table_args__ = (UniqueConstraint("fight_id", "number"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    fight_id: Mapped[int] = mapped_column(ForeignKey("davy_fights.id"))
-    number: Mapped[int]
-    title: Mapped[str] = mapped_column(String(150))
-    winner_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
-    result: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
 class Alliance(Base):
@@ -249,10 +222,9 @@ class AllianceMember(Base):
 
 class CountryAffiliation(Base):
     __tablename__ = "country_affiliations"
-    __table_args__ = (UniqueConstraint("guild_id", "season", "user_id"),)
+    __table_args__ = (UniqueConstraint("guild_id", "user_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger)
-    season: Mapped[str] = mapped_column(String(30))
     user_id: Mapped[int] = mapped_column(BigInteger)
     crew_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
     country_code: Mapped[str] = mapped_column(String(2))
@@ -262,17 +234,12 @@ class CountryAffiliation(Base):
 
 class CountryInfluence(Base):
     __tablename__ = "country_influence"
-    __table_args__ = (UniqueConstraint("guild_id", "season", "country_code", "crew_id"),)
+    __table_args__ = (UniqueConstraint("guild_id", "country_code", "crew_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger)
-    season: Mapped[str] = mapped_column(String(30))
     country_code: Mapped[str] = mapped_column(String(2))
     crew_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
-    verified_work: Mapped[float] = mapped_column(default=0)
-    contributions: Mapped[float] = mapped_column(default=0)
-    events: Mapped[float] = mapped_column(default=0)
-    community: Mapped[float] = mapped_column(default=0)
-    score: Mapped[float] = mapped_column(default=0)
+    influence: Mapped[float] = mapped_column(default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -280,7 +247,6 @@ class TerritoryHistory(Base):
     __tablename__ = "territory_history"
     id: Mapped[int] = mapped_column(primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger)
-    season: Mapped[str] = mapped_column(String(30))
     country_code: Mapped[str] = mapped_column(String(2))
     state: Mapped[str] = mapped_column(String(30))
     crew_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
@@ -293,8 +259,10 @@ class Bounty(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger)
     user_id: Mapped[int] = mapped_column(BigInteger)
+    member_name: Mapped[str] = mapped_column(String(150), default="")
     amount: Mapped[int] = mapped_column(BigInteger)
     reason: Mapped[str] = mapped_column(Text)
+    avatar_url: Mapped[str | None] = mapped_column(Text)
     issued_by: Mapped[int] = mapped_column(BigInteger)
     active: Mapped[bool] = mapped_column(default=True)
     issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
