@@ -2,7 +2,7 @@
 // MapCN is built on MapLibre GL; this small vendored surface keeps the map
 // component local to the product while exposing the layers this app needs.
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import maplibregl, { type FillLayerSpecification, type LineLayerSpecification } from "maplibre-gl";
+import maplibregl, { type FillLayerSpecification, type LineLayerSpecification, type LngLatBoundsLike, type StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 
@@ -13,9 +13,13 @@ type MapProps = {
   className?: string;
   center?: [number, number];
   zoom?: number;
+  mapStyle?: string | StyleSpecification;
+  /** Fit this box on load instead of using center/zoom. */
+  bounds?: LngLatBoundsLike;
+  label?: string;
 };
 
-export function Map({ children, className, center = [10, 15], zoom = 1.6 }: MapProps) {
+export function Map({ children, className, center = [10, 15], zoom = 1.6, mapStyle = CARTO_STYLE, bounds, label }: MapProps) {
   const container = useRef<HTMLDivElement>(null);
   const [map, setMap] = useState<maplibregl.Map | null>(null);
 
@@ -23,11 +27,13 @@ export function Map({ children, className, center = [10, 15], zoom = 1.6 }: MapP
     if (!container.current) return;
     const instance = new maplibregl.Map({
       container: container.current,
-      style: CARTO_STYLE,
+      style: mapStyle,
       center,
       zoom,
-      minZoom: 1.2,
+      bounds,
+      minZoom: bounds ? -2 : 1.2,
       renderWorldCopies: false,
+      cooperativeGestures: true,
       attributionControl: { compact: true },
     });
     instance.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
@@ -35,7 +41,7 @@ export function Map({ children, className, center = [10, 15], zoom = 1.6 }: MapP
     return () => instance.remove();
   }, []);
 
-  return <div className={className ?? "map"} ref={container}>{map ? <MapInstanceContext.Provider value={map}>{children}</MapInstanceContext.Provider> : null}</div>;
+  return <div className={className ?? "map"} ref={container} role="region" aria-label={label}>{map ? <MapInstanceContext.Provider value={map}>{children}</MapInstanceContext.Provider> : null}</div>;
 }
 
 const MapInstanceContext = createContext<maplibregl.Map | null>(null);
