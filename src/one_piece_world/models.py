@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -18,6 +19,18 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+class UTCDateTime(TypeDecorator):
+    """SQLite drops tzinfo on the way back; every rule compares against aware UTC."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_result_value(self, value, dialect):
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value
 
 
 class Base(DeclarativeBase):
@@ -49,6 +62,7 @@ class FightState(StrEnum):
     PENDING = "pending"
     PREPARING = "preparing"
     COMPLETE = "complete"
+    EXPIRED = "expired"
 
 
 class CanonCrew(Base):
@@ -139,11 +153,11 @@ class ServerCrew(Base):
     wins: Mapped[int] = mapped_column(default=0)
     losses: Mapped[int] = mapped_column(default=0)
     legendary_flag: Mapped[bool] = mapped_column(default=False)
-    provisional_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    vulnerable_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    protected_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    provisional_until: Mapped[datetime] = mapped_column(UTCDateTime)
+    vulnerable_since: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    protected_until: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_active_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class CrewMember(Base):
@@ -157,8 +171,10 @@ class CrewMember(Base):
     active: Mapped[bool] = mapped_column(default=True)
     interests: Mapped[list] = mapped_column(JSON, default=list)
     contribution_score: Mapped[int] = mapped_column(default=0)
-    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-    last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sail_streak: Mapped[int] = mapped_column(default=0)
+    last_sailed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    joined_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+    last_active_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class CharacterAssignment(Base):
@@ -175,8 +191,8 @@ class CharacterAssignment(Base):
     original_name: Mapped[str | None] = mapped_column(String(150))
     position: Mapped[str] = mapped_column(String(100))
     primary: Mapped[bool] = mapped_column(default=True)
-    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assigned_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+    released_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class DavyFight(Base):
@@ -190,11 +206,14 @@ class DavyFight(Base):
     mandatory: Mapped[bool] = mapped_column(default=False)
     pot: Mapped[int] = mapped_column(default=0)
     equalized_size: Mapped[int] = mapped_column(default=0)
-    prepare_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    prepare_until: Mapped[datetime | None] = mapped_column(UTCDateTime)
     winner_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
     poached: Mapped[bool] = mapped_column(default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    rally: Mapped[dict | None] = mapped_column(JSON)
+    rounds: Mapped[list | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class Alliance(Base):
@@ -202,7 +221,7 @@ class Alliance(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger)
     name: Mapped[str] = mapped_column(String(150))
-    founded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    founded_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
     status: Mapped[str] = mapped_column(String(20), default="pending")
     achievements: Mapped[list] = mapped_column(JSON, default=list)
     victories: Mapped[int] = mapped_column(default=0)
@@ -216,8 +235,8 @@ class AllianceMember(Base):
     alliance_id: Mapped[int] = mapped_column(ForeignKey("alliances.id"))
     crew_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
     accepted: Mapped[bool] = mapped_column(default=False)
-    joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    joined_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    left_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class CountryAffiliation(Base):
@@ -229,7 +248,7 @@ class CountryAffiliation(Base):
     crew_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
     country_code: Mapped[str] = mapped_column(String(2))
     public_consent: Mapped[bool] = mapped_column(default=False)
-    selected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    selected_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class CountryInfluence(Base):
@@ -240,7 +259,7 @@ class CountryInfluence(Base):
     country_code: Mapped[str] = mapped_column(String(2))
     crew_id: Mapped[int] = mapped_column(ForeignKey("server_crews.id"))
     influence: Mapped[float] = mapped_column(default=0)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class TerritoryHistory(Base):
@@ -251,7 +270,7 @@ class TerritoryHistory(Base):
     state: Mapped[str] = mapped_column(String(30))
     crew_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
     score: Mapped[float] = mapped_column(default=0)
-    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    changed_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class Bounty(Base):
@@ -265,7 +284,7 @@ class Bounty(Base):
     avatar_url: Mapped[str | None] = mapped_column(Text)
     issued_by: Mapped[int] = mapped_column(BigInteger)
     active: Mapped[bool] = mapped_column(default=True)
-    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    issued_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class GovernmentAction(Base):
@@ -276,8 +295,8 @@ class GovernmentAction(Base):
     target_crew_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
     reason: Mapped[str] = mapped_column(Text)
     fair_terms: Mapped[dict] = mapped_column(JSON, default=dict)
-    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
-    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    starts_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+    ends_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     issued_by: Mapped[int] = mapped_column(BigInteger)
 
 
@@ -292,7 +311,7 @@ class Contribution(Base):
     points: Mapped[float]
     evidence_url: Mapped[str | None] = mapped_column(Text)
     verified_by: Mapped[int | None] = mapped_column(BigInteger)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class Article(Base):
@@ -306,8 +325,8 @@ class Article(Base):
     crew_id: Mapped[int | None] = mapped_column(ForeignKey("server_crews.id"))
     country_code: Mapped[str | None] = mapped_column(String(2))
     published: Mapped[bool] = mapped_column(default=False)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    published_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
 
 
 class Consent(Base):
@@ -319,4 +338,21 @@ class Consent(Base):
     show_name: Mapped[bool] = mapped_column(default=False)
     show_country: Mapped[bool] = mapped_column(default=False)
     show_projects: Mapped[bool] = mapped_column(default=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+
+
+class BoycottPledge(Base):
+    """A member's private word. The target is shown only to its owner, never published."""
+
+    __tablename__ = "boycott_pledges"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    guild_id: Mapped[int] = mapped_column(BigInteger)
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    target: Mapped[str] = mapped_column(String(100))
+    public: Mapped[bool] = mapped_column(default=False)
+    active: Mapped[bool] = mapped_column(default=True)
+    streak: Mapped[int] = mapped_column(default=0)
+    days_kept: Mapped[int] = mapped_column(default=0)
+    last_kept_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    pledged_at: Mapped[datetime] = mapped_column(UTCDateTime, default=now)
+    ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

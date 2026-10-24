@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     territory_threshold: float = 100
     berry_stake: int = 50
     poach_window_hours: int = 48
+    davy_prepare_hours: int = 24
+    challenge_expiry_hours: int = 48
+    sail_cooldown_hours: int = 20
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-flash"

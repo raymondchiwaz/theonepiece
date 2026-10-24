@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from datetime import UTC, datetime
 
 import discord
@@ -20,7 +21,6 @@ from .models import (
     CanonCharacter,
     CanonCrew,
     CharacterAssignment,
-    CrewLevel,
     CrewMember,
     CrewState,
     ServerCrew,
@@ -38,17 +38,26 @@ from .services import (
     crew_members,
     crew_profile,
     declare_emergency,
+    drop_pledge,
+    expire_stale_challenges,
     issue_bounty,
     join_crew,
+    keep_pledges,
     leaderboard,
     leave_crew,
+    my_pledges,
     open_fights,
     poach_member,
+    rally,
+    resolve_due_fights,
     resolve_territories,
+    sail,
     select_character,
     set_influence,
+    take_pledge,
     weekly_maintenance,
 )
+from .voyage import COURSES, GAMES, ROUND_LINES, title
 
 STATE_EMOJI = {
     CrewState.PROVISIONAL: "🐣 Provisional",
@@ -58,11 +67,16 @@ STATE_EMOJI = {
     CrewState.DISBANDED: "💀 Disbanded",
 }
 
-LEVEL_CHOICES = [
-    app_commands.Choice(name="Rookie — 6 slots", value="rookie"),
-    app_commands.Choice(name="Grand Line — 8 slots", value="grand_line"),
-    app_commands.Choice(name="Supernova — 10 slots", value="supernova"),
-    app_commands.Choice(name="Emperor — 12 slots", value="emperor"),
+COURSE_CHOICES = [
+    app_commands.Choice(name="🌊 East Blue — safe, small haul", value="east_blue"),
+    app_commands.Choice(name="🌀 Grand Line — 70% success, solid haul", value="grand_line"),
+    app_commands.Choice(name="🔥 New World — 40% success, huge haul, rare jackpot", value="new_world"),
+]
+
+GAME_CHOICES = [
+    app_commands.Choice(name="🍩 Donut Race", value="donut"),
+    app_commands.Choice(name="🔴 Groggy Ring", value="groggy"),
+    app_commands.Choice(name="⚔️ Combat (captains count double)", value="combat"),
 ]
 
 STAKE_CHOICES = [
@@ -219,6 +233,7 @@ def make_chopper() -> WorldBot:
     alliance = app_commands.Group(name="alliance", description="Pirate alliances")
     country = app_commands.Group(name="country", description="World map territory game")
     davy = app_commands.Group(name="davy", description="Davy Back Fights")
+    pledge = app_commands.Group(name="pledge", description="Private boycott pledges — a pirate keeps their word")
 
     @crew.command(name="available", description="See which canon crews are still free")
     async def available(i: discord.Interaction, manga_spoilers: bool = False):
@@ -237,8 +252,7 @@ def make_chopper() -> WorldBot:
 
     @crew.command(name="claim", description="Claim a canon crew and become its captain")
     @app_commands.autocomplete(crew_name=ac_claimable_crews)
-    @app_commands.choices(level=LEVEL_CHOICES)
-    async def claim(i: discord.Interaction, crew_name: str, level: app_commands.Choice[str]):
+    async def claim(i: discord.Interaction, crew_name: str):
         await i.response.defer(ephemeral=True)
         try:
             async with Session() as db:
@@ -249,9 +263,7 @@ def make_chopper() -> WorldBot:
                 )
                 if not canon:
                     raise RuleError("Pick a crew from the list — /crew available shows them.")
-                row = await claim_crew(
-                    db, i.guild_id, i.user.id, i.user.display_name, canon.id, CrewLevel(level.value)
-                )
+                row = await claim_crew(db, i.guild_id, i.user.id, i.user.display_name, canon.id)
             role = await i.guild.create_role(
                 name=row.name,
                 colour=discord.Colour.from_str(row.color),
@@ -274,6 +286,7 @@ def make_chopper() -> WorldBot:
                 f"🏴 {row.name} — flag raised!",
                 f"**{i.user.display_name}** takes the helm as captain!\n"
                 f"Gather **{row.minimum_roster} crewmates within 7 days** to sail officially.\n"
+                f"Win Davy Back Fights to rise from Rookie to Emperor.\n"
                 f"Private deck: {channel.mention}",
             )
             if row.jolly_roger_url:
@@ -707,16 +720,17 @@ def make_chopper() -> WorldBot:
                     raise RuleError("Defender crew not found.")
                 if a.id == b.id:
                     raise RuleError("You can't challenge your own ship… probably.")
-                f = await challenge(db, i.guild_id, a.id, b.id, stake.value)
+                f = await challenge(db, i.guild_id, a.id, b.id, stake.value, i.channel_id)
             stake_text = {
                 "berries": f"💰 **{f.pot} BP** escrowed per side — winner takes the pot!",
                 "crew_member": "🩸 **CREW STAKES** — winner may poach one sailor (48h window)!",
                 "bragging_rights": "🎺 Pure pride on the line.",
             }[f.stake]
             note = (
-                "\n⚡ The defender is **vulnerable** — this fight starts immediately!"
+                "\n⚡ The defender is **vulnerable** — preparation starts now. Everyone `/davy rally`!"
                 if f.mandatory
-                else "\n⏳ Waiting for the defender's captain to `/davy accept`."
+                else f"\n⏳ Defender's captain: `/davy accept {f.id}` within "
+                f"{settings().challenge_expiry_hours}h or it lapses."
             )
             e = bot_embed(
                 "chopper",
@@ -734,7 +748,15 @@ def make_chopper() -> WorldBot:
             rows = await open_fights(db, i.guild_id)
         lines = []
         for f, a, b in rows:
-            state = "🤝 awaiting accept" if f.state == "pending" else "⚔️ preparing"
+            if f.state == "pending":
+                state = "🤝 awaiting accept"
+            else:
+                sailors = list((f.rally or {}).get("sailors", {}).values())
+                state = (
+                    f"⚔️ games <t:{int(f.prepare_until.timestamp())}:R> · rallied "
+                    f"{sailors.count(f.challenger_id)}–{sailors.count(f.defender_id)}"
+                    f" of {f.equalized_size}"
+                )
             lines.append(
                 f"**#{f.id}** {a} vs {b} — {state} · stake: {f.stake.replace('_', ' ')}"
             )
@@ -755,7 +777,31 @@ def make_chopper() -> WorldBot:
                 bot_embed(
                     "chopper",
                     f"⚔️ Fight #{row.id} is ON!",
-                    f"**{challenger.name}** vs your crew — 48 hours to prepare. Good luck!",
+                    f"**{challenger.name}** vs your crew! Games begin "
+                    f"<t:{int(row.prepare_until.timestamp())}:R>.\n"
+                    "Both crews: `/davy rally` into 🍩 Donut Race, 🔴 Groggy Ring or ⚔️ Combat. "
+                    "Where you stack your sailors decides the odds.",
+                ),
+                ephemeral=False,
+            )
+        except RuleError as e:
+            await fail(i, "chopper", e)
+
+    @davy.command(name="rally", description="Throw yourself into one of the three games")
+    @app_commands.choices(game=GAME_CHOICES)
+    async def rally_cmd(i: discord.Interaction, game: app_commands.Choice[str]):
+        await i.response.defer()
+        try:
+            async with Session() as db:
+                f, crew_row, strength = await rally(db, i.guild_id, i.user.id, game.value)
+            power = (f.rally or {}).get("power", {}).get(str(crew_row.id), {})
+            spread = " · ".join(f"{GAMES[g]} {power.get(g, 0)}" for g in GAMES)
+            await send(
+                i,
+                bot_embed(
+                    "chopper",
+                    f"📣 {i.user.display_name} rallies for {GAMES[game.value]}!",
+                    f"+{strength} for the **{crew_row.name}** in fight #{f.id}.\n{spread}",
                 ),
                 ephemeral=False,
             )
@@ -790,6 +836,114 @@ def make_chopper() -> WorldBot:
             )
         except RuleError as e:
             await fail(i, "chopper", e)
+
+    @bot.tree.command(name="sail", description="Set sail for the day — the further out, the bigger the risk")
+    @app_commands.choices(course=COURSE_CHOICES)
+    async def sail_cmd(i: discord.Interaction, course: app_commands.Choice[str]):
+        await i.response.defer()
+        try:
+            async with Session() as db:
+                report = await sail(
+                    db,
+                    i.guild_id,
+                    i.user.id,
+                    course.value,
+                    avatar_url=str(i.user.display_avatar.replace(size=512, format="png")),
+                )
+        except RuleError as e:
+            return await fail(i, "chopper", e)
+        v = report.voyage
+        heading = "💎 LEGENDARY HAUL!" if v.jackpot else "⛵ Smooth sailing!" if v.success else "🌪️ Rough seas!"
+        e = bot_embed("chopper", f"{heading} {COURSES[v.course].label}", v.story)
+        if v.success:
+            e.add_field(name="Crew chest", value=f"+฿{v.chest:,} → **{report.crew.name}**", inline=True)
+            e.add_field(name="Bounty", value=f"+฿{v.bounty:,}", inline=True)
+        else:
+            e.add_field(name="Haul", value="Nothing but stories. Try again tomorrow!", inline=True)
+        e.add_field(
+            name="Poster",
+            value=f"฿{report.bounty:,} · {title(report.bounty)}",
+            inline=True,
+        )
+        streak = f"🔥 {report.streak}-day streak"
+        if v.multiplier > 1:
+            streak += f" (×{v.multiplier:.1f})"
+        e.add_field(name="Streak", value=streak, inline=True)
+        if report.country_code and v.influence:
+            e.add_field(name="Influence", value=f"+{v.influence} in {report.country_code}", inline=True)
+        if report.new_title:
+            e.add_field(
+                name="🚨 New wanted poster!",
+                value=f"The World Government now calls you **{report.new_title}**.",
+                inline=False,
+            )
+        await send(i, e, ephemeral=False)
+
+    @pledge.command(name="take", description="Make a private boycott pledge (only you see what it is)")
+    @app_commands.describe(
+        what="What you're boycotting — kept private, shown only to you",
+        announce_milestones="Let Morgans celebrate your streak milestones (never names the target)",
+    )
+    async def pledge_take(i: discord.Interaction, what: str, announce_milestones: bool = False):
+        await i.response.defer(ephemeral=True)
+        try:
+            async with Session() as db:
+                row = await take_pledge(db, i.guild_id, i.user.id, what, announce_milestones)
+        except RuleError as e:
+            return await fail(i, "chopper", e)
+        await send(
+            i,
+            bot_embed(
+                "chopper",
+                f"🤝 Pledge #{row.id} sworn",
+                f"**{row.target}**\nRenew your word daily with `/pledge keep`. "
+                "Each day kept earns bounty and crew contribution.",
+            ),
+        )
+
+    @pledge.command(name="keep", description="Renew your word for today")
+    async def pledge_keep(i: discord.Interaction):
+        await i.response.defer(ephemeral=True)
+        try:
+            async with Session() as db:
+                report = await keep_pledges(
+                    db,
+                    i.guild_id,
+                    i.user.id,
+                    i.user.display_name,
+                    str(i.user.display_avatar.replace(size=512, format="png")),
+                )
+        except RuleError as e:
+            return await fail(i, "chopper", e)
+        body = (
+            f"{report.kept} pledge{'s' if report.kept != 1 else ''} kept · "
+            f"🔥 best streak **{report.best_streak} days**\n"
+            f"Poster: ฿{report.bounty:,} · {title(report.bounty)}"
+        )
+        if report.milestones:
+            body += f"\n🏅 Milestone reached: **{', '.join(map(str, report.milestones))} days**!"
+        await send(i, bot_embed("chopper", "⚓ Your word holds", body))
+
+    @pledge.command(name="list", description="See your own pledges (private)")
+    async def pledge_list(i: discord.Interaction):
+        await i.response.defer(ephemeral=True)
+        async with Session() as db:
+            rows = await my_pledges(db, i.guild_id, i.user.id)
+        lines = [f"`#{p.id}` **{p.target}** — 🔥 {p.streak} · {p.days_kept} days kept" for p in rows]
+        await send(
+            i,
+            bot_embed("chopper", "🤝 Your pledges", "\n".join(lines) or "No pledges yet — /pledge take."),
+        )
+
+    @pledge.command(name="drop", description="Release a pledge")
+    async def pledge_drop(i: discord.Interaction, pledge_id: int):
+        await i.response.defer(ephemeral=True)
+        try:
+            async with Session() as db:
+                row = await drop_pledge(db, i.guild_id, i.user.id, pledge_id)
+        except RuleError as e:
+            return await fail(i, "chopper", e)
+        await send(i, bot_embed("chopper", f"Pledge #{row.id} released", f"Kept for {row.days_kept} days."))
 
     @country.command(name="affiliate", description="Pick your country for the world map game")
     @app_commands.describe(public_on_map="Show an anonymous count for your country on the public map")
@@ -866,13 +1020,57 @@ def make_chopper() -> WorldBot:
             async with Session() as db:
                 await weekly_maintenance(db, guild.id)
 
-    @roster_audit.before_loop
-    async def before_audit():
-        await bot.wait_until_ready()
+    @tasks.loop(minutes=5)
+    async def fight_clock():
+        try:
+            async with Session() as db:
+                lapsed = await expire_stale_challenges(db)
+                played = await resolve_due_fights(db)
+        except Exception:  # noqa: BLE001
+            # An unhandled error would stop the loop for good; log and retry next tick.
+            traceback.print_exc()
+            return
+        for f in lapsed:
+            await announce(
+                f.channel_id,
+                bot_embed(
+                    "chopper",
+                    f"⌛ Challenge #{f.id} lapsed",
+                    "Nobody answered. Any staked berries went back to both chests.",
+                ),
+            )
+        for f, winner, loser in played:
+            names = {winner.id: winner.name, loser.id: loser.name}
+            e = bot_embed("chopper", f"🏆 DAVY BACK FIGHT #{f.id}: {winner.name} WIN!")
+            for n, r in enumerate(f.rounds or [], 1):
+                w = names[r["winner_id"]]
+                other = loser.name if w == winner.name else winner.name
+                x, y = r["power"]
+                e.add_field(
+                    name=f"Round {n} — {GAMES[r['game']]} ({x} vs {y} rallied)",
+                    value=ROUND_LINES[r["game"]].format(w=f"**{w}**", l=other),
+                    inline=False,
+                )
+            if f.stake == "crew_member":
+                e.add_field(name="🩸 Stakes", value=f"{winner.name}'s captain may `/crew poach` one sailor for 48h.", inline=False)
+            elif f.pot:
+                e.add_field(name="💰 Pot", value=f"฿{f.pot * 2:,} to {winner.name}.", inline=False)
+            await announce(f.channel_id, e)
 
-    for group in (crew, character, alliance, country, davy):
+    async def announce(channel_id: int | None, e: discord.Embed):
+        channel = bot.get_channel(channel_id) if channel_id else None
+        if channel:
+            try:
+                await channel.send(embed=e)
+            except discord.HTTPException:
+                pass
+
+    for loop in (roster_audit, fight_clock):
+        loop.before_loop(bot.wait_until_ready)
+
+    for group in (crew, character, alliance, country, davy, pledge):
         bot.tree.add_command(group)
-    bot.background_loops.append(roster_audit)
+    bot.background_loops.extend([roster_audit, fight_clock])
     return bot
 
 
@@ -952,6 +1150,7 @@ def make_morgans() -> WorldBot:
             "territory": "🗺️",
             "crew": "🏴‍☠️",
             "bounty": "☠️",
+            "pledge": "🤝",
         }
         for n, x in enumerate(rows, 1):
             emoji = category_emoji.get(x.category, "📌")

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import random
+import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 
@@ -14,6 +16,7 @@ from .models import (
     AllianceMember,
     Article,
     Bounty,
+    BoycottPledge,
     CanonCharacter,
     CanonCrew,
     CharacterAssignment,
@@ -29,6 +32,7 @@ from .models import (
     Spoiler,
     TerritoryHistory,
 )
+from .voyage import COURSES, GAMES, MILLION, Voyage, play_rounds, roll_voyage, title
 
 LEVELS = {
     CrewLevel.ROOKIE: (6, 3),
@@ -37,7 +41,20 @@ LEVELS = {
     CrewLevel.EMPEROR: (12, 6),
 }
 
+# Levels are earned by Davy Back wins, never picked.
+PROMOTIONS = (
+    (15, CrewLevel.EMPEROR),
+    (8, CrewLevel.SUPERNOVA),
+    (3, CrewLevel.GRAND_LINE),
+)
+
 STAKES = ("bragging_rights", "berries", "crew_member")
+
+FIGHT_BOUNTY_WIN = 20 * MILLION
+FIGHT_BOUNTY_BRAVE = 5 * MILLION
+PLEDGE_BOUNTY = 2 * MILLION
+PLEDGE_MILESTONES = (7, 30, 100)
+MAX_PLEDGES = 5
 
 WIN_HEADLINES = [
     "{w} SINK {l} IN DAVY BACK FIGHT #{n}!",
@@ -128,20 +145,31 @@ async def claim_crew(
                 position=captain.role,
             )
         )
-    db.add(_article(guild_id, f"crew-claim-{crew.id}", CLAIM_HEADLINES, f"Under captain {display_name}, a new flag joins the Grand Line.", "crew", crew_id=crew.id, crew_name=crew.name))
+    db.add(
+        _story(
+            guild_id,
+            f"crew-claim-{crew.id}",
+            random.choice(CLAIM_HEADLINES).format(c=crew.name.upper()),
+            f"Under captain {display_name}, a new flag joins the Grand Line.",
+            "crew",
+            crew_id=crew.id,
+        )
+    )
     await db.commit()
     return crew
 
 
-def _article(guild_id, slug_base, templates, body, category, **kw):
-    name = kw.pop("crew_name", "")
-    headline = random.choice(templates).format(c=name.upper(), w="", l="", n="")
+def _story(guild_id, slug_base, headline, body, category, **kw) -> Article:
+    """Game-generated stories print immediately; Morgans never sits on a scoop."""
+    now = datetime.now(UTC)
     return Article(
         guild_id=guild_id,
-        slug=f"{slug_base}-{int(datetime.now(UTC).timestamp())}",
+        slug=f"{slug_base}-{int(now.timestamp())}-{secrets.token_hex(3)}",
         headline=headline,
         body=body,
         category=category,
+        published=True,
+        published_at=now,
         **kw,
     )
 
@@ -163,7 +191,8 @@ async def create_custom_crew(
     canon = (await db.scalars(select(CanonCrew.official_name))).all()
     normalized = name.casefold().strip()
     if any(
-        SequenceMatcher(normalized, x.casefold()) >= 0.82 for x in [*existing, *canon]
+        SequenceMatcher(None, normalized, x.casefold()).ratio() >= 0.82
+        for x in [*existing, *canon]
     ):
         raise RuleError("That name too closely imitates an existing or canonical crew.")
     if not 4 <= capacity <= 12:
@@ -195,6 +224,16 @@ async def create_custom_crew(
             user_id=user_id,
             original_name=captain_name,
             position="Captain",
+        )
+    )
+    db.add(
+        _story(
+            guild_id,
+            f"crew-found-{crew.id}",
+            random.choice(CLAIM_HEADLINES).format(c=crew.name.upper()),
+            f"Captain {captain_name} hoists a brand-new flag. {description}".strip(),
+            "crew",
+            crew_id=crew.id,
         )
     )
     await db.commit()
@@ -315,15 +354,23 @@ async def join_crew(db: AsyncSession, guild_id: int, user_id: int, display_name:
         .where(CrewMember.crew_id == row.id, CrewMember.active)
     ) >= row.capacity:
         raise RuleError("That ship is full!")
-    if await db.scalar(
-        select(CrewMember.id).where(
-            CrewMember.guild_id == guild_id, CrewMember.user_id == user_id
-        )
-    ):
-        raise RuleError("You already belong to a crew.")
-    db.add(
-        CrewMember(guild_id=guild_id, crew_id=row.id, user_id=user_id, display_name=display_name)
+    existing = await db.scalar(
+        select(CrewMember).where(CrewMember.guild_id == guild_id, CrewMember.user_id == user_id)
     )
+    if existing and existing.active:
+        raise RuleError("You already belong to a crew.")
+    now = datetime.now(UTC)
+    if existing:
+        # One row per sailor per server: rejoining revives it so the streak and score carry over.
+        existing.crew_id, existing.active, existing.display_name = row.id, True, display_name
+        existing.joined_at = existing.last_active_at = now
+    else:
+        db.add(
+            CrewMember(
+                guild_id=guild_id, crew_id=row.id, user_id=user_id, display_name=display_name
+            )
+        )
+    row.last_active_at = now
     await db.commit()
     return row
 
@@ -378,12 +425,12 @@ async def poach_member(db: AsyncSession, guild_id: int, captain_id: int, target_
     if assignment:
         assignment.released_at = datetime.now(UTC)
     db.add(
-        Article(
-            guild_id=guild_id,
-            slug=f"poach-{fight.id}-{int(datetime.now(UTC).timestamp())}",
-            headline=f"STOLEN AT SEA! {my_crew.name.upper()} CLAIM A SAILOR FROM {victim.name.upper()}!",
-            body=f"The Davy Back Fight stakes were real. One member of {victim.name} now sails under the flag of {my_crew.name}.",
-            category="davy_back",
+        _story(
+            guild_id,
+            f"poach-{fight.id}",
+            f"STOLEN AT SEA! {my_crew.name.upper()} CLAIM A SAILOR FROM {victim.name.upper()}!",
+            f"The Davy Back Fight stakes were real. One member of {victim.name} now sails under the flag of {my_crew.name}.",
+            "davy_back",
             crew_id=my_crew.id,
         )
     )
@@ -397,7 +444,10 @@ async def challenge(
     challenger_id: int,
     defender_id: int,
     stake: str = "berries",
+    channel_id: int | None = None,
 ):
+    if stake not in STAKES:
+        raise RuleError("Unknown stake.")
     a, b = await db.get(ServerCrew, challenger_id), await db.get(ServerCrew, defender_id)
     if not a or not b or a.guild_id != guild_id or b.guild_id != guild_id or a.id == b.id:
         raise RuleError("Invalid crews.")
@@ -433,13 +483,6 @@ async def challenge(
     )
     if open_fight:
         raise RuleError("One of these crews is already sailing toward a fight.")
-    pot = settings().berry_stake if stake == "berries" else 0
-    if pot:
-        broke = [c.name for c in (a, b) if c.weekly_bp < pot]
-        if broke:
-            raise RuleError(f"{' and '.join(broke)} can't cover the {pot} BP stake.")
-        a.weekly_bp -= pot
-        b.weekly_bp -= pot
     mandatory = b.state == CrewState.VULNERABLE
     if mandatory and await db.scalar(
         select(DavyFight.id).where(
@@ -449,6 +492,15 @@ async def challenge(
         )
     ):
         raise RuleError("This vulnerable crew already met its mandatory defence this fortnight.")
+    pot = settings().berry_stake if stake == "berries" else 0
+    if pot:
+        broke = [c.name for c in (a, b) if c.weekly_bp < pot]
+        if broke:
+            raise RuleError(
+                f"{' and '.join(broke)} can't cover the {pot} BP stake — go /sail and fill the chest!"
+            )
+        a.weekly_bp -= pot
+        b.weekly_bp -= pot
     ac = await roster_size(db, a.id)
     bc = await roster_size(db, b.id)
     fight = DavyFight(
@@ -460,8 +512,11 @@ async def challenge(
         state=FightState.PREPARING if mandatory else FightState.PENDING,
         pot=pot,
         equalized_size=min(ac, bc),
-        prepare_until=now + timedelta(hours=48) if mandatory else None,
+        prepare_until=now + timedelta(hours=settings().davy_prepare_hours) if mandatory else None,
+        channel_id=channel_id,
+        rally={},
     )
+    a.last_active_at = now
     db.add(fight)
     await db.commit()
     return fight
@@ -480,12 +535,19 @@ async def accept_fight(db: AsyncSession, guild_id: int, fight_id: int, captain_i
     if fight.state != FightState.PENDING:
         raise RuleError("This fight is not awaiting acceptance.")
     fight.state = FightState.PREPARING
-    fight.prepare_until = datetime.now(UTC) + timedelta(hours=48)
+    fight.prepare_until = datetime.now(UTC) + timedelta(hours=settings().davy_prepare_hours)
+    defender.last_active_at = datetime.now(UTC)
     await db.commit()
     return fight
 
 
-async def complete_fight(db: AsyncSession, guild_id: int, fight_id: int, winner_id: int):
+async def complete_fight(
+    db: AsyncSession,
+    guild_id: int,
+    fight_id: int,
+    winner_id: int,
+    rounds: list[dict] | None = None,
+):
     fight = await db.get(DavyFight, fight_id)
     if not fight or fight.guild_id != guild_id or fight.state != FightState.PREPARING:
         raise RuleError("Fight cannot be settled from its current state.")
@@ -495,40 +557,99 @@ async def complete_fight(db: AsyncSession, guild_id: int, fight_id: int, winner_
     loser = await db.get(
         ServerCrew, fight.defender_id if winner_id == fight.challenger_id else fight.challenger_id
     )
+    now = datetime.now(UTC)
     if fight.pot:
         winner.weekly_bp += fight.pot * 2
     winner.wins += 1
     loser.losses += 1
-    loser.protected_until = datetime.now(UTC) + timedelta(days=3)
+    loser.protected_until = now + timedelta(days=3)
     loser.state = CrewState.RECOVERY
     fight.winner_id = winner.id
     fight.state = FightState.COMPLETE
-    fight.completed_at = datetime.now(UTC)
+    fight.completed_at = now
+    fight.rounds = rounds
     stake_text = {
         "bragging_rights": "Bragging rights only — pride was the prize.",
         "berries": f"{fight.pot} BP stakes; winner takes the pot.",
         "crew_member": "Stakes were CREW. The winner has 48 hours to poach one sailor.",
     }[fight.stake]
-    headline = random.choice(WIN_HEADLINES).format(w=winner.name.upper(), l=loser.name.upper(), n=fight.id)
+    names = {winner.id: winner.name, loser.id: loser.name}
+    play_by_play = " ".join(
+        f"{GAMES[r['game']]}: {names[r['winner_id']]}." for r in rounds or []
+    )
+    await _pay_fighters(db, fight, winner, loser)
     db.add(
-        Article(
-            guild_id=guild_id,
-            slug=f"davy-{fight.id}-{int(datetime.now(UTC).timestamp())}",
-            headline=headline,
-            body=f"{winner.name} defeated {loser.name} in a Davy Back Fight. {stake_text}",
-            category="davy_back",
+        _story(
+            guild_id,
+            f"davy-{fight.id}",
+            random.choice(WIN_HEADLINES).format(
+                w=winner.name.upper(), l=loser.name.upper(), n=fight.id
+            ),
+            f"{winner.name} defeated {loser.name} in a Davy Back Fight. {play_by_play} {stake_text}",
+            "davy_back",
             crew_id=winner.id,
         )
     )
+    promoted = _promote(winner)
+    if promoted:
+        db.add(
+            _story(
+                guild_id,
+                f"promotion-{winner.id}",
+                f"{winner.name.upper()} RISE TO {promoted.replace('_', ' ').upper()} RANK!",
+                f"{winner.wins} Davy Back victories. The ship now carries {winner.capacity} sailors.",
+                "crew",
+                crew_id=winner.id,
+            )
+        )
     await db.commit()
     return fight
+
+
+def _promote(crew: ServerCrew) -> CrewLevel | None:
+    order = list(LEVELS)
+    for wins, level in PROMOTIONS:
+        if crew.wins >= wins and order.index(level) > order.index(CrewLevel(crew.level)):
+            crew.level = level
+            capacity, minimum = LEVELS[level]
+            crew.capacity = max(crew.capacity, capacity)
+            crew.minimum_roster = max(crew.minimum_roster, minimum)
+            return level
+    return None
+
+
+async def _pay_fighters(db: AsyncSession, fight: DavyFight, winner: ServerCrew, loser: ServerCrew):
+    """Everyone who rallied gets a poster bump; winners more. Captains always fought."""
+    sailors = dict((fight.rally or {}).get("sailors", {}))
+    sailors.setdefault(str(winner.captain_user_id), winner.id)
+    sailors.setdefault(str(loser.captain_user_id), loser.id)
+    for user_id, crew_id in sailors.items():
+        member = await db.scalar(
+            select(CrewMember).where(
+                CrewMember.guild_id == fight.guild_id, CrewMember.user_id == int(user_id)
+            )
+        )
+        if not member:
+            continue
+        won = crew_id == winner.id
+        await raise_bounty(
+            db,
+            fight.guild_id,
+            member.user_id,
+            member.display_name,
+            FIGHT_BOUNTY_WIN if won else FIGHT_BOUNTY_BRAVE,
+            f"{'Won' if won else 'Fought bravely in'} Davy Back Fight #{fight.id}.",
+        )
 
 
 async def open_fights(db: AsyncSession, guild_id: int):
     rows = (
         await db.scalars(
             select(DavyFight)
-            .where(DavyFight.guild_id == guild_id, DavyFight.state != FightState.COMPLETE)
+            .where(
+                DavyFight.guild_id == guild_id,
+                DavyFight.state.in_([FightState.PENDING, FightState.PREPARING]),
+            )
             .order_by(DavyFight.created_at.desc())
         )
     ).all()
@@ -721,12 +842,12 @@ async def resolve_territories(db: AsyncSession, guild_id: int):
         if owner:
             crew = await db.get(ServerCrew, owner)
             db.add(
-                Article(
-                    guild_id=guild_id,
-                    slug=f"territory-{code.lower()}-{int(datetime.now(UTC).timestamp())}",
-                    headline=f"BIG NEWS! {crew.name.upper()} CLAIMS {code}!",
-                    body=f"{crew.name} reached {lead.influence:.1f} influence in {code}. Fictional server game territory — not a political claim.",
-                    category="territory",
+                _story(
+                    guild_id,
+                    f"territory-{code.lower()}",
+                    f"BIG NEWS! {crew.name.upper()} CLAIMS {code}!",
+                    f"{crew.name} reached {lead.influence:.1f} influence in {code}. Fictional server game territory — not a political claim.",
+                    "territory",
                     crew_id=owner,
                     country_code=code,
                 )
@@ -800,3 +921,347 @@ async def declare_emergency(
     crew.vulnerable_since = datetime.now(UTC)
     await db.commit()
     return row
+
+
+# ------------------------------------------------------------- earned bounties
+
+
+async def raise_bounty(
+    db: AsyncSession,
+    guild_id: int,
+    user_id: int,
+    member_name: str,
+    amount: int,
+    reason: str,
+    avatar_url: str | None = None,
+) -> tuple[int, int]:
+    """Deeds push the poster up in place; Imu's decrees replace it outright."""
+    row = await db.scalar(
+        select(Bounty).where(Bounty.guild_id == guild_id, Bounty.user_id == user_id, Bounty.active)
+    )
+    if not row:
+        row = Bounty(
+            guild_id=guild_id, user_id=user_id, amount=0, issued_by=0, member_name=member_name
+        )
+        db.add(row)
+    before = row.amount
+    row.amount = before + amount
+    row.reason = reason
+    row.member_name = member_name
+    if avatar_url:
+        row.avatar_url = avatar_url
+    if title(row.amount) != title(before):
+        db.add(
+            _story(
+                guild_id,
+                f"bounty-{user_id}",
+                f"NEW POSTER! {member_name.upper()} IS NOW {title(row.amount).upper()}: ฿{row.amount:,}!",
+                f"The World Government has revised the bounty on {member_name}. Latest offence: {reason}",
+                "bounty",
+            )
+        )
+    return before, row.amount
+
+
+# --------------------------------------------------------------------- voyages
+
+
+@dataclass
+class SailReport:
+    voyage: Voyage
+    crew: ServerCrew
+    streak: int
+    bounty: int
+    new_title: str | None
+    country_code: str | None
+
+
+async def sail(
+    db: AsyncSession,
+    guild_id: int,
+    user_id: int,
+    course: str,
+    avatar_url: str | None = None,
+    rng: random.Random | None = None,
+) -> SailReport:
+    if course not in COURSES:
+        raise RuleError("Unknown course.")
+    member = await db.scalar(
+        select(CrewMember).where(
+            CrewMember.guild_id == guild_id, CrewMember.user_id == user_id, CrewMember.active
+        )
+    )
+    if not member:
+        raise RuleError("Join a crew before you set sail — /crew join or /crew create.")
+    now = datetime.now(UTC)
+    cooldown = timedelta(hours=settings().sail_cooldown_hours)
+    if member.last_sailed_at and member.last_sailed_at > now - cooldown:
+        ready = member.last_sailed_at + cooldown
+        raise RuleError(f"Your ship is still docked for repairs. Next voyage <t:{int(ready.timestamp())}:R>.")
+    keeps_streak = member.last_sailed_at and member.last_sailed_at > now - timedelta(hours=48)
+    streak = member.sail_streak + 1 if keeps_streak else 1
+    crew = await db.get(ServerCrew, member.crew_id)
+    voyage = roll_voyage(course, member.display_name, streak, rng)
+
+    member.sail_streak, member.last_sailed_at = streak, now
+    member.last_active_at = crew.last_active_at = now
+    member.contribution_score += 2 if voyage.success else 1
+    crew.weekly_bp += voyage.chest
+
+    bounty, new_title = 0, None
+    if voyage.bounty:
+        before, bounty = await raise_bounty(
+            db, guild_id, user_id, member.display_name, voyage.bounty, voyage.story, avatar_url
+        )
+        new_title = title(bounty) if title(bounty) != title(before) else None
+    else:
+        current = await db.scalar(
+            select(Bounty.amount).where(
+                Bounty.guild_id == guild_id, Bounty.user_id == user_id, Bounty.active
+            )
+        )
+        bounty = current or 0
+
+    country = await db.scalar(
+        select(CountryAffiliation).where(
+            CountryAffiliation.guild_id == guild_id, CountryAffiliation.user_id == user_id
+        )
+    )
+    if country and voyage.influence:
+        country.crew_id = crew.id  # influence follows the sailor's current flag
+        row = await db.scalar(
+            select(CountryInfluence).where(
+                CountryInfluence.guild_id == guild_id,
+                CountryInfluence.country_code == country.country_code,
+                CountryInfluence.crew_id == crew.id,
+            )
+        )
+        if not row:
+            row = CountryInfluence(
+                guild_id=guild_id, country_code=country.country_code, crew_id=crew.id, influence=0
+            )
+            db.add(row)
+        row.influence += voyage.influence
+        row.updated_at = now
+
+    if voyage.jackpot:
+        db.add(
+            _story(
+                guild_id,
+                f"jackpot-{user_id}",
+                f"LEGENDARY HAUL! {member.display_name.upper()} OF THE {crew.name.upper()} STRIKES IT RICH!",
+                voyage.story,
+                "crew",
+                crew_id=crew.id,
+            )
+        )
+    await db.commit()
+    return SailReport(
+        voyage, crew, streak, bounty, new_title, country.country_code if country else None
+    )
+
+
+# ------------------------------------------------------------ playable Davy Back
+
+
+async def rally(db: AsyncSession, guild_id: int, user_id: int, game: str):
+    """Commit yourself to one of the three games. Each crew fields at most the equalized size."""
+    if game not in GAMES:
+        raise RuleError("Pick donut, groggy or combat.")
+    member = await db.scalar(
+        select(CrewMember).where(
+            CrewMember.guild_id == guild_id, CrewMember.user_id == user_id, CrewMember.active
+        )
+    )
+    if not member:
+        raise RuleError("Only crew members can rally.")
+    fight = await db.scalar(
+        select(DavyFight).where(
+            DavyFight.guild_id == guild_id,
+            DavyFight.state == FightState.PREPARING,
+            or_(DavyFight.challenger_id == member.crew_id, DavyFight.defender_id == member.crew_id),
+        )
+    )
+    if not fight:
+        raise RuleError("Your crew has no fight in preparation. Accepted fights open the rally.")
+    state = fight.rally or {}
+    sailors = dict(state.get("sailors", {}))
+    power = {k: dict(v) for k, v in state.get("power", {}).items()}
+    if str(user_id) in sailors:
+        raise RuleError("You already rallied for this fight. Trust your crewmates!")
+    mine = str(member.crew_id)
+    if sum(1 for c in sailors.values() if c == member.crew_id) >= max(fight.equalized_size, 1):
+        raise RuleError(
+            f"Fair terms: each side fields {fight.equalized_size} sailors and yours are all in."
+        )
+    crew = await db.get(ServerCrew, member.crew_id)
+    strength = 2 if game == "combat" and crew.captain_user_id == user_id else 1
+    power.setdefault(mine, {})
+    power[mine][game] = power[mine].get(game, 0) + strength
+    sailors[str(user_id)] = member.crew_id
+    fight.rally = {"power": power, "sailors": sailors}  # reassign so the JSON column is flushed
+    member.last_active_at = crew.last_active_at = datetime.now(UTC)
+    await db.commit()
+    return fight, crew, strength
+
+
+async def resolve_due_fights(
+    db: AsyncSession, rng: random.Random | None = None, now: datetime | None = None
+):
+    """Play out every fight whose preparation window closed. Returns (fight, winner, loser)."""
+    now = now or datetime.now(UTC)
+    due = (
+        await db.scalars(
+            select(DavyFight).where(
+                DavyFight.state == FightState.PREPARING, DavyFight.prepare_until <= now
+            )
+        )
+    ).all()
+    results = []
+    for fight in due:
+        power = (fight.rally or {}).get("power", {})
+        winner_id, rounds = play_rounds(power, fight.challenger_id, fight.defender_id, rng)
+        await complete_fight(db, fight.guild_id, fight.id, winner_id, rounds)
+        loser_id = fight.defender_id if winner_id == fight.challenger_id else fight.challenger_id
+        results.append(
+            (fight, await db.get(ServerCrew, winner_id), await db.get(ServerCrew, loser_id))
+        )
+    return results
+
+
+async def expire_stale_challenges(db: AsyncSession, now: datetime | None = None):
+    """Unanswered challenges lapse and refund the pot, so ignoring one can't freeze a crew."""
+    now = now or datetime.now(UTC)
+    cutoff = now - timedelta(hours=settings().challenge_expiry_hours)
+    stale = (
+        await db.scalars(
+            select(DavyFight).where(
+                DavyFight.state == FightState.PENDING, DavyFight.created_at <= cutoff
+            )
+        )
+    ).all()
+    for fight in stale:
+        fight.state = FightState.EXPIRED
+        if fight.pot:
+            for crew_id in (fight.challenger_id, fight.defender_id):
+                (await db.get(ServerCrew, crew_id)).weekly_bp += fight.pot
+    await db.commit()
+    return stale
+
+
+# -------------------------------------------------------------- boycott pledges
+
+
+def _clean_target(target: str) -> str:
+    cleaned = " ".join(target.replace("@", "").split())
+    if not 2 <= len(cleaned) <= 100:
+        raise RuleError("Describe your pledge in 2–100 characters.")
+    return cleaned
+
+
+async def take_pledge(
+    db: AsyncSession, guild_id: int, user_id: int, target: str, public: bool = False
+) -> BoycottPledge:
+    target = _clean_target(target)
+    active = (
+        await db.scalars(
+            select(BoycottPledge).where(
+                BoycottPledge.guild_id == guild_id,
+                BoycottPledge.user_id == user_id,
+                BoycottPledge.active,
+            )
+        )
+    ).all()
+    if len(active) >= MAX_PLEDGES:
+        raise RuleError(f"A pirate keeps at most {MAX_PLEDGES} oaths at once. Drop one first.")
+    if any(p.target.casefold() == target.casefold() for p in active):
+        raise RuleError("You already carry that pledge.")
+    row = BoycottPledge(guild_id=guild_id, user_id=user_id, target=target, public=public)
+    db.add(row)
+    await db.commit()
+    return row
+
+
+async def my_pledges(db: AsyncSession, guild_id: int, user_id: int):
+    return (
+        await db.scalars(
+            select(BoycottPledge)
+            .where(
+                BoycottPledge.guild_id == guild_id,
+                BoycottPledge.user_id == user_id,
+                BoycottPledge.active,
+            )
+            .order_by(BoycottPledge.pledged_at)
+        )
+    ).all()
+
+
+async def drop_pledge(db: AsyncSession, guild_id: int, user_id: int, pledge_id: int):
+    row = await db.get(BoycottPledge, pledge_id)
+    if not row or row.guild_id != guild_id or row.user_id != user_id or not row.active:
+        raise RuleError("No active pledge with that number.")
+    row.active = False
+    row.ended_at = datetime.now(UTC)
+    await db.commit()
+    return row
+
+
+@dataclass
+class PledgeReport:
+    kept: int
+    best_streak: int
+    bounty: int
+    milestones: list[int]
+
+
+async def keep_pledges(
+    db: AsyncSession, guild_id: int, user_id: int, display_name: str, avatar_url: str | None = None
+) -> PledgeReport:
+    """Daily honor check-in. Reward is flat per day, however many pledges you hold."""
+    pledges = await my_pledges(db, guild_id, user_id)
+    if not pledges:
+        raise RuleError("You hold no pledges. Take one with /pledge take.")
+    now = datetime.now(UTC)
+    cooldown = timedelta(hours=settings().sail_cooldown_hours)
+    if all(p.last_kept_at and p.last_kept_at > now - cooldown for p in pledges):
+        raise RuleError("You already renewed your word today. Come back tomorrow.")
+    milestones = []
+    for p in pledges:
+        if p.last_kept_at and p.last_kept_at > now - cooldown:
+            continue
+        p.streak = p.streak + 1 if p.last_kept_at and p.last_kept_at > now - timedelta(hours=48) else 1
+        p.days_kept += 1
+        p.last_kept_at = now
+        if p.streak in PLEDGE_MILESTONES:
+            milestones.append(p.streak)
+            if p.public:
+                db.add(
+                    _story(
+                        guild_id,
+                        f"pledge-{p.id}-{p.streak}",
+                        f"A PIRATE'S WORD! {display_name.upper()} HOLDS FAST FOR {p.streak} DAYS!",
+                        f"{display_name} has kept a personal pledge for {p.streak} straight days. "
+                        "Morgans respects a sailor who keeps their word.",
+                        "pledge",
+                    )
+                )
+    best = max(p.streak for p in pledges)
+    member = await db.scalar(
+        select(CrewMember).where(
+            CrewMember.guild_id == guild_id, CrewMember.user_id == user_id, CrewMember.active
+        )
+    )
+    if member:
+        member.contribution_score += 1
+        member.last_active_at = now
+    _, bounty = await raise_bounty(
+        db,
+        guild_id,
+        user_id,
+        display_name,
+        PLEDGE_BOUNTY,
+        f"Kept their word for {best} straight days.",
+        avatar_url,
+    )
+    await db.commit()
+    return PledgeReport(len(pledges), best, bounty, sorted(set(milestones)))

@@ -21,9 +21,20 @@ NEW_COLUMNS = {
         "member_name": "VARCHAR(150) DEFAULT '' NOT NULL",
         "avatar_url": "TEXT",
     },
-    "davy_fights": {"poached": "BOOLEAN DEFAULT 0 NOT NULL"},
+    "davy_fights": {
+        "poached": "BOOLEAN DEFAULT 0 NOT NULL",
+        "channel_id": "BIGINT",
+        "rally": "JSON",
+        "rounds": "JSON",
+    },
+    "crew_members": {
+        "sail_streak": "INTEGER DEFAULT 0 NOT NULL",
+        "last_sailed_at": "DATETIME",
+    },
 }
-DROP_TABLES = ("crew_ratings", "fight_rounds", "country_influence", "territory_history", "country_affiliations")
+OBSOLETE_TABLES = ("crew_ratings", "fight_rounds")
+# Rebuilt only when an old shape is missing a column; live map data survives restarts.
+RESETTABLE_TABLES = ("country_influence", "territory_history", "country_affiliations")
 
 
 async def _migrate_sqlite(conn) -> None:
@@ -35,8 +46,13 @@ async def _migrate_sqlite(conn) -> None:
         for name, ddl in columns.items():
             if name not in existing:
                 await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
-    for table in DROP_TABLES:
+    for table in OBSOLETE_TABLES:
         await conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+    for table in RESETTABLE_TABLES:
+        rows = (await conn.execute(text(f"PRAGMA table_info({table})"))).fetchall()
+        existing = {row[1] for row in rows}
+        if existing and not set(Base.metadata.tables[table].columns.keys()) <= existing:
+            await conn.execute(text(f"DROP TABLE {table}"))
 
 
 async def init_db() -> None:
